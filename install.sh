@@ -4,6 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 install -Dm755 "$1" ~/.local/bin/encore
 install -Dm644 icons/icon.png ~/.local/share/icons/hicolor/512x512/apps/encore.png
+install -Dm644 icons/icon.svg ~/.local/share/icons/hicolor/scalable/apps/encore.svg
+# An icon index made by another app hides icons added after it.
+if [ -e ~/.local/share/icons/hicolor/icon-theme.cache ]; then
+  for tool in gtk4-update-icon-cache gtk-update-icon-cache; do
+    command -v $tool >/dev/null && $tool -qft ~/.local/share/icons/hicolor && break
+  done
+fi
 install -Dm644 dist/encore.desktop ~/.local/share/applications/encore.desktop
 sed -i "s#^Exec=.*#Exec=$HOME/.local/bin/encore#" ~/.local/share/applications/encore.desktop
 update-desktop-database ~/.local/share/applications 2>/dev/null || true

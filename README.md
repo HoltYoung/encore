@@ -1,7 +1,11 @@
-# Encore
+<div align="center">
+  <img src="icons/icon.svg" width="128" alt="Encore logo: a letter e that is also a replay loop around a play button">
+  <h1>Encore</h1>
+  <p>A music player in the style of Apple Music that can also find and download songs,<br>
+  through <a href="https://nicotine-plus.org">Nicotine+</a> and the Soulseek network. For Linux.</p>
+</div>
 
-A music player in the style of Apple Music that can also find and download songs,
-through [Nicotine+](https://nicotine-plus.org) and the Soulseek network.
+![Album library with the player bar at the bottom](docs/albums.webp)
 
 - **Search once.** Type any song, typos included. Encore shows what you own first, then real
   songs and albums, each listed once.
@@ -11,6 +15,18 @@ through [Nicotine+](https://nicotine-plus.org) and the Soulseek network.
 - **Whole albums**, from one person's folder where possible.
 - **Shared-file search** for leaks and rarities: thousands of files folded into one line per song.
 - **Twelve themes**, under Theme in the sidebar.
+
+## Screenshots
+
+| Search | Album downloads |
+|---|---|
+| ![Search results showing songs and albums](docs/search.webp) | ![Downloads page with progress for each song](docs/downloads.webp) |
+
+![Home page](docs/home.webp)
+
+**Themes**
+
+![Six of the twelve themes: Ocean, Paper, Neon, Rosé, Forest and Midnight](docs/themes.webp)
 
 ## Requirements
 

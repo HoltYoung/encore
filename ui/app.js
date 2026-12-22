@@ -409,7 +409,7 @@ function renderLinks() {
 
 function paintBadge() {
   const n = jobs.filter(j => !["done", "failed"].includes(j.state)).length, badge = $("#links .badge");
-  badge.textContent = n || ""; badge.hidden = !n;
+  if (badge) { badge.textContent = n || ""; badge.hidden = !n; }
 }
 
 // ---- Player --------------------------------------------------------------
@@ -779,8 +779,9 @@ listen("found", e => { found = e.payload; if (route.view === "search") render(tr
 
 [mine] = await Promise.all([invoke("mine"), loadLibrary()]);
 plays = await invoke("plays");
-{ const now = await invoke("online"); link = now.link ?? "idle"; found = now.found; await onJobs(now.jobs); }
 setInterval(async () => { plays = await invoke("plays"); }, 30000);
 render();
 onPlayer(await invoke("snapshot"));
 renderNow(); loadWords();
+// Downloads come last: whatever happens there, the player itself is up.
+{ const now = await invoke("online"); link = now.link ?? "idle"; found = now.found; await onJobs(now.jobs); }
