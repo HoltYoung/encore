@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, Album, Song};
 use crate::library::{Track, track_id};
+use crate::linked::Linked;
 use crate::matching::{File, Want, squash};
 use crate::player::{Cmd, Player, Snapshot};
 use crate::queue::Repeat;
@@ -105,6 +106,8 @@ pub enum Msg {
     Harvest(Result<Harvest, String>),
     Vibe { text: String, found: Result<(String, Vec<Song>, bool), String> },
     Sound(String, Option<sound::Sound>),
+    /// Whether a linked account has this song. If so it is among the tracks by now.
+    Streamed(String, bool),
     /// An imported song under the catalogue's names.
     Resolved(String, Song),
 }
@@ -585,6 +588,8 @@ pub struct Setup {
     /// Re-read the music folders.
     pub rescan: Box<dyn Fn() + Send>,
     pub tell: Box<dyn Fn(Discover) + Send>,
+    /// Linked accounts, which may have a song at once.
+    pub linked: Linked,
     pub tell_imports: Box<dyn Fn(Vec<Import>) + Send>,
     pub toast: Box<dyn Fn(String) + Send>,
 }
@@ -630,6 +635,8 @@ struct Booth {
     hold: String,
     /// Imported songs being looked up in the catalogue.
     resolving: HashSet<String>,
+    /// Songs being looked for on a linked account.
+    streaming: HashSet<String>,
     /// The library or the imports changed since they were compared.
     unmatched: bool,
     imports_dirty: bool,
@@ -679,6 +686,7 @@ impl Booth {
             room_checked: None,
             hold: String::new(),
             resolving: HashSet::new(),
+            streaming: HashSet::new(),
             unmatched: true,
             imports_dirty: true,
             dirty: true,
@@ -753,7 +761,20 @@ impl Booth {
                 }
                 (self.s.loved, self.s.listed) = (loved, listed);
             }
-            Msg::Library => self.index(),
+            Msg::Library => {
+                self.index();
+                self.arrived();
+            }
+            Msg::Streamed(key, found) => {
+                self.streaming.remove(&key);
+                if found {
+                    self.index();
+                    self.arrived();
+                } else {
+                    // Get it the other way, right now.
+                    (self.next_look, self.dirty) = (None, true);
+                }
+            }
             Msg::Harvest(h) => {
                 self.harvesting = false;
                 match h {
@@ -860,11 +881,19 @@ impl Booth {
         met.into_iter().chain(self.owned.get(key)).find(|id| tracks.contains_key(*id)).cloned()
     }
 
+    /// The same, but only if it is here as a file.
+    fn file_of(&self, key: &str) -> Option<String> {
+        let id = self.id_of(key)?;
+        self.s.tracks.read().unwrap().get(&id).is_some_and(|t| t.from.is_empty()).then_some(id)
+    }
+
     /// Note which songs are in the library now.
     fn index(&mut self) {
         self.unmatched = true;
         let tracks = self.s.tracks.read().unwrap();
-        self.owned = tracks.values().filter(|t| !t.stash).flat_map(|t| keys_of(t).into_iter().map(|k| (k, t.id.clone()))).collect();
+        // A file is better than a stream of the same song, so files go in last.
+        let (files, streams): (Vec<&Track>, Vec<&Track>) = tracks.values().filter(|t| !t.stash).partition(|t| t.from.is_empty());
+        self.owned = streams.into_iter().chain(files).flat_map(|t| keys_of(t).into_iter().map(|k| (k, t.id.clone()))).collect();
         drop(tracks);
         (self.dirty, self.next_look) = (true, None);
     }
@@ -887,6 +916,7 @@ impl Booth {
             }
             self.meet(p);
         }
+        self.stream(&songs, &missing);
         let first_ready = chosen.as_ref().is_none_or(|k| !missing.contains(k));
         self.anchor = None;
         if !ready.is_empty() && first_ready {
@@ -898,6 +928,22 @@ impl Booth {
             let join = songs.iter().map(|p| p.song.key.clone()).filter(|k| !first.contains(k) || first.len() > 1).collect();
             self.waiting = Awaited { first, join };
         }
+    }
+
+    /// Look for songs on linked accounts, in order, before fetching any.
+    fn stream(&mut self, songs: &[Pick], missing: &[String]) {
+        if missing.is_empty() || !self.s.linked.can_stream() {
+            return;
+        }
+        let wanted: Vec<Song> = songs.iter().filter(|p| missing.contains(&p.song.key)).take(40).map(|p| p.song.clone()).collect();
+        self.streaming.extend(wanted.iter().map(|s| s.key.clone()));
+        let (tx, linked, stop) = (self.tx.clone(), self.s.linked.clone(), self.stop.clone());
+        std::thread::spawn(move || {
+            for s in wanted {
+                let found = !stop.load(Relaxed) && linked.find(&s).is_some();
+                let _ = tx.send(Msg::Streamed(s.key, found));
+            }
+        });
     }
 
     fn station(&mut self, id: Option<String>) {
@@ -1091,7 +1137,10 @@ impl Booth {
         // Playlists say what someone likes before their songs are here.
         let listed = self.m.imports.iter().flat_map(|i| &i.songs).filter(|i| i.track.is_empty());
         let listed = listed.map(|i| Evidence { artist: &i.song.artist, plays: 0, last: 0, loved: false, owned: true });
-        taste::liked(here.chain(gone).chain(listed), &self.m.listens, now())
+        // What linked accounts say is played or followed there.
+        let often = self.s.linked.often();
+        let often = often.iter().map(|(artist, n)| Evidence { artist, plays: *n, last: 0, loved: false, owned: true });
+        taste::liked(here.chain(gone).chain(listed).chain(often), &self.m.listens, now())
     }
 
     // ---- Suggesting ----
@@ -1282,8 +1331,11 @@ impl Booth {
 
     /// Here, or on its way. `quietly` counts background fetches as on their way.
     fn have_or_busy(&self, key: &str, quietly: bool) -> bool {
-        self.jobs.get(key).is_some_and(|(s, quiet)| !matches!(s, State::Done | State::Failed) && (quietly || !quiet))
-            || self.id_of(key).is_some()
+        self.busy(key, quietly) || self.id_of(key).is_some()
+    }
+
+    fn busy(&self, key: &str, quietly: bool) -> bool {
+        self.streaming.contains(key) || self.jobs.get(key).is_some_and(|(s, quiet)| !matches!(s, State::Done | State::Failed) && (quietly || !quiet))
     }
 
     /// Songs worth having ready, most urgent first.
@@ -1417,7 +1469,7 @@ impl Booth {
         }
         let at = now();
         let next = (self.m.imports.iter().flat_map(|i| &i.songs))
-            .find(|i| i.track.is_empty() && at.saturating_sub(i.tried) > 2 * DAY && !self.resolving.contains(&i.song.key) && !self.have_or_busy(&i.song.key, true));
+            .find(|i| i.track.is_empty() && at.saturating_sub(i.tried) > 2 * DAY && !self.resolving.contains(&i.song.key) && !self.busy(&i.song.key, true) && self.file_of(&i.song.key).is_none());
         let Some(song) = next.map(|i| i.song.clone()) else { return };
         self.resolving.insert(song.key.clone());
         let tx = self.tx.clone();
@@ -1450,7 +1502,7 @@ impl Booth {
         let mut imports = std::mem::take(&mut self.m.imports);
         for i in imports.iter_mut().flat_map(|i| &mut i.songs) {
             let full = catalog::key(&i.song.title, &i.song.artist);
-            let id = self.id_of(&i.song.key).or_else(|| self.id_of(&full)).unwrap_or_default();
+            let id = self.file_of(&i.song.key).or_else(|| self.file_of(&full)).unwrap_or_default();
             if !id.is_empty() {
                 i.track = id;
             } else if !i.track.is_empty() && !self.s.tracks.read().unwrap().contains_key(&i.track) {
@@ -1648,7 +1700,7 @@ impl Booth {
             return;
         }
         let tracks = self.s.tracks.read().unwrap();
-        let next = tracks.values().find(|t| !self.sounds.contains_key(&t.id) && !self.deaf.contains(&t.id));
+        let next = tracks.values().find(|t| t.from.is_empty() && !self.sounds.contains_key(&t.id) && !self.deaf.contains(&t.id));
         let next = next.map(|t| (t.id.clone(), t.path.clone(), t.duration));
         drop(tracks);
         if self.unsaved_sounds >= 25 || (next.is_none() && self.unsaved_sounds > 0) {

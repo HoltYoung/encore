@@ -153,6 +153,19 @@ fn tidy<T>(q: &str, items: &mut Vec<T>, names: impl Fn(&T) -> String) {
     }
 }
 
+/// How well a result answers a search. The catalogue's own order puts covers that
+/// name-drop an artist above the artist, so how much a song is played counts too.
+fn fit(q: &str, s: &Song, place: usize, rank: f64) -> f64 {
+    let name = squash(&format!("{} {}", s.title, s.artist));
+    let asked = fold(q);
+    let words: Vec<&str> = asked.split_whitespace().collect();
+    let there = words.iter().filter(|w| name.contains(**w)).count() as f64 / words.len().max(1) as f64;
+    // By the artist asked for, rather than about them.
+    let by = squash(&s.artist);
+    let theirs = !by.is_empty() && words.iter().any(|w| w.len() > 2 && by.contains(w));
+    2.0 * there + rank / 1e6 + if theirs { 0.5 } else { 0.0 } - place as f64 * 0.02
+}
+
 pub fn search(q: &str) -> Result<Found, String> {
     let (songs, albums) = std::thread::scope(|s| {
         let albums = s.spawn(|| get("search/album", &[("q", q), ("limit", "12")]));
@@ -162,7 +175,11 @@ pub fn search(q: &str) -> Result<Found, String> {
     let mut out = Found::default();
     // The same recording is listed once per compilation it appears on.
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for s in songs["data"].as_array().into_iter().flatten().filter_map(|v| song(v, None)) {
+    let mut fits: HashMap<String, f64> = HashMap::new();
+    for (n, v) in songs["data"].as_array().into_iter().flatten().enumerate() {
+        let Some(s) = song(v, None) else { continue };
+        let f = fits.entry(s.key.clone()).or_insert(f64::MIN);
+        *f = f.max(fit(q, &s, n, v["rank"].as_f64().unwrap_or(0.0)));
         match seen.get(&s.key) {
             Some(i) if s.explicit && !out.songs[*i].explicit => out.songs[*i] = s,
             Some(_) => {}
@@ -173,6 +190,7 @@ pub fn search(q: &str) -> Result<Found, String> {
         }
     }
     tidy(q, &mut out.songs, |s| format!("{} {} {}", s.title, s.artist, s.album));
+    out.songs.sort_by(|a, b| fits[&b.key].total_cmp(&fits[&a.key]));
     out.songs.truncate(12);
     let mut titles = std::collections::HashSet::new();
     for v in albums.ok().iter().flat_map(|a| a["data"].as_array()).flatten() {
@@ -293,6 +311,20 @@ pub fn album(a: &Album) -> Result<Vec<Song>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_real_song_comes_first() {
+        let s = |title: &str, artist: &str| super::Song { title: title.into(), artist: artist.into(), ..Default::default() };
+        let order = |q: &str, all: &[(super::Song, f64)]| {
+            let mut all: Vec<(f64, &str)> = all.iter().enumerate().map(|(n, (s, r))| (super::fit(q, s, n, *r), s.artist.as_str())).collect();
+            all.sort_by(|a, b| b.0.total_cmp(&a.0));
+            all[0].1.to_string()
+        };
+        let again = [(s("See You Again (Remix)", "Alexandre A."), 2472.0), (s("See You Again Tyler The Creator", "Lee Sang Gul"), 18474.0), (s("Until I See You Again", "Tyler Garrett"), 1623.0), (s("See You Again (feat. Kali Uchis)", "Tyler, The Creator"), 885558.0)];
+        assert_eq!(order("tyler see you again", &again), "Tyler, The Creator");
+        // Little known is fine when it is what was asked for.
+        assert_eq!(order("florida now candido", &[(s("Florida!!!", "Taylor Swift"), 900000.0), (s("Florida", "$now Candido"), 900.0)]), "$now Candido");
+    }
+
     use super::*;
 
     fn tidied(q: &str, items: &[&'static str]) -> Vec<&'static str> {

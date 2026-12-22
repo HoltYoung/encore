@@ -44,6 +44,15 @@ pub struct Track {
     /// Fetched ahead of time by the DJ: playable, but not part of the library.
     #[serde(default)]
     pub stash: bool,
+    /// The linked service it streams from, if it is not a file.
+    #[serde(default)]
+    pub from: String,
+    /// Artwork on the web, for streamed songs.
+    #[serde(default)]
+    pub art_url: String,
+    /// Streamed, but not saved in the account's library.
+    #[serde(default)]
+    pub loose: bool,
     mtime: u64,
     size: u64,
 }
@@ -64,6 +73,10 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// A song's id comes from where it sits in the music folder.
+pub fn album_id(artist: &str, album: &str) -> String {
+    hash(format!("{}\0{}", artist.to_lowercase(), album.to_lowercase()).as_bytes())
+}
+
 pub fn track_id(root: &Path, path: &Path) -> String {
     hash(path.strip_prefix(root).unwrap_or(path).as_os_str().as_encoded_bytes())
 }
@@ -217,7 +230,7 @@ impl Library {
         t.album_id = if t.album.is_empty() {
             t.id.clone()
         } else {
-            hash(format!("{}\0{}", t.album_artist.to_lowercase(), t.album.to_lowercase()).as_bytes())
+            album_id(&t.album_artist, &t.album)
         };
 
         // Loose covers only count inside an album's own folder: in the shared

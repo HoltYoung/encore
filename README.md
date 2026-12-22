@@ -14,7 +14,9 @@
   or stalls, it moves on to the next person. Double-click to play as soon as it lands.
 - **YouTube and SoundCloud as a backup.** Nobody on Soulseek has it? Encore looks for the artist's own upload there, checks
   artist, title and length, and labels it properly. Needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`sudo dnf install yt-dlp`); uses no account.
-- **Playlists from Apple Music and Spotify.** Paste a public link or pick an exported file (CSV, Music library XML, Spotify's
+- **Linked accounts.** Sign in to Apple Music or Spotify once and your playlists and saved songs show up, stay up to date,
+  feed the recommendations, and play in full if your plan allows it (Apple Music, Spotify Premium). Files you have come first.
+- **Playlists without an account.** Paste a public link or pick an exported file (CSV, Music library XML, Spotify's
   account data). Songs you have are added at once, the rest arrive in the background, in the right order.
 - **Whole albums**, from one person's folder where possible.
 - **Shared-file search** for leaks and rarities: thousands of files folded into one line per song.
@@ -68,7 +70,10 @@ in the background when needed. If it was already open the first time, press **Re
 Windows and macOS are not supported yet.
 
 Song names, artwork, previews and lengths come from Deezer's public catalogue, which receives the words you search for
-and the names of artists and songs Encore looks up for suggestions. Lyrics are looked up on lrclib.net while
+and the names of artists and songs Encore looks up for suggestions. Linked accounts need Google Chrome (or Brave, Edge, Vivaldi):
+Encore runs a separate, hidden one that holds the sign-in and plays the services' own web players. Passwords are typed on their
+pages and never reach Encore. This is unofficial, may be against their terms, and can stop working when they change something.
+Lyrics are looked up on lrclib.net while
 you have them open, by song and artist name; Settings turns that off. Songs Soulseek doesn't have are looked up on YouTube and SoundCloud;
 mind their terms and your local law. Fetching ahead pauses on metered connections and when the disk is nearly full.
 Only download and share what you have the right to.
@@ -96,7 +101,7 @@ ffmpeg for formats it lacks), `library.rs` scans and watches the folder, `mpris.
 handles media keys, and `ui/` is the interface. `catalog.rs` looks songs up, `matching.rs` decides which shared
 file is the right song and the best copy, `soulseek.rs` runs searches and downloads, and
 `nicotine-plugin/` is the part that lives inside Nicotine+. `taste.rs` decides what you might like, `sound.rs` measures how
-songs sound, `web.rs` looks beyond Soulseek, `import.rs` reads playlists, `words.rs` finds lyrics, and `dj.rs` fetches ahead, keeps the queue going and cleans up.
+songs sound, `web.rs` looks beyond Soulseek, `import.rs` reads playlists, `words.rs` finds lyrics, `linked.rs` and `browser.rs` handle linked accounts through the scripts in `pages/`, and `dj.rs` fetches ahead, keeps the queue going and cleans up.
 
 Tests: `cargo test`. Set `ENCORE_TEST_LIBRARY=/path/to/music` to also compare every
 song in that folder with ffmpeg's decoding.

@@ -14,6 +14,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 
 use crate::decode::Source;
+use crate::linked::{Streams, streamed};
 use crate::queue::{Item, Queue, Repeat};
 use crate::resample::Resampler;
 
@@ -104,7 +105,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(paths: Paths, session_file: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Self {
+    pub fn start(paths: Paths, streams: Box<dyn Streams>, session_file: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Self {
         let (tx, rx) = channel();
         let session: Session = crate::store::load(&session_file);
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
@@ -116,6 +117,9 @@ impl Player {
             resume_at: session.position,
             out: None,
             feed: None,
+            streams,
+            far: None,
+            turn: 0,
             paths,
             session_file,
             snapshot: snapshot.clone(),
@@ -289,6 +293,10 @@ struct Engine {
     resume_at: f64,
     out: Option<Output>,
     feed: Option<Feed>,
+    /// Plays songs from linked accounts, one at a time and apart from the feed.
+    streams: Box<dyn Streams>,
+    far: Option<Far>,
+    turn: u64,
     paths: Paths,
     session_file: PathBuf,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -298,12 +306,21 @@ struct Engine {
     dirty: bool,
 }
 
+/// A streamed song that is playing or paused.
+struct Far {
+    item: Item,
+    counted: bool,
+    /// The sound has started, as last told to the listener.
+    going: bool,
+}
+
 impl Engine {
     fn run(&mut self, rx: Receiver<Cmd>) {
         let mut last_tick = Instant::now();
         let mut last_save = Instant::now();
         loop {
             let wait = match (self.playing, self.out.is_some()) {
+                (true, _) if self.far.is_some() => 60,
                 (true, _) => 15,
                 (false, true) => 200,
                 (false, false) => 2000,
@@ -326,6 +343,7 @@ impl Engine {
             self.check_output();
             self.fill();
             self.follow();
+            self.follow_far();
             if self.playing && last_tick.elapsed() > Duration::from_millis(500) {
                 last_tick = Instant::now();
                 let p = self.position();
@@ -459,6 +477,10 @@ impl Engine {
     }
 
     fn position(&self) -> f64 {
+        if self.far.is_some() {
+            let now = self.streams.now();
+            return if now.turn == self.turn { now.position() } else { self.resume_at };
+        }
         match &self.feed {
             Some(f) => f.segments.front().map_or(0.0, |s| {
                 s.offset + f.heard.load(Acquire).saturating_sub(s.start) as f64 / RATE as f64
@@ -470,6 +492,10 @@ impl Engine {
     fn seek(&mut self, to: f64) {
         let end = self.duration();
         let to = if end > 0.0 { to.clamp(0.0, (end - 0.25).max(0.0)) } else { to.max(0.0) };
+        if self.far.is_some() && self.streams.now().started {
+            self.streams.seek(to);
+            return (self.on_event)(Event::Seeked(to));
+        }
         self.cue(to);
         (self.on_event)(Event::Seeked(to));
     }
@@ -482,6 +508,9 @@ impl Engine {
     /// Point playback at `at` seconds into the current queue entry.
     fn cue(&mut self, at: f64) {
         self.feed = None;
+        if self.far.take().is_some() {
+            self.streams.pause();
+        }
         self.resume_at = at;
         if self.playing {
             self.load();
@@ -491,6 +520,14 @@ impl Engine {
     /// Start decoding the current entry and hand the callback its new reel.
     fn load(&mut self) {
         let Some(item) = self.queue.current().cloned() else { return };
+        if let Some(path) = self.path(&item).filter(|p| streamed(p).is_some()) {
+            // Encore's own output has nothing to say meanwhile.
+            self.out = None;
+            self.turn += 1;
+            self.streams.play(self.turn, &path, self.resume_at, self.volume * self.volume);
+            self.far = Some(Far { item, counted: false, going: false });
+            return;
+        }
         if self.out.is_none() {
             match Output::open() {
                 Ok(o) => self.out = Some(o),
@@ -528,11 +565,17 @@ impl Engine {
         self.fill();
         if let Some(o) = &self.out {
             let _ = o.reels.send(Reel { samples: consumer, heard });
+            // After a streamed song this output is a new one, and starts out paused.
+            o.shared.playing.store(self.playing, Release);
         }
     }
 
+    fn path(&self, item: &Item) -> Option<PathBuf> {
+        self.paths.read().unwrap().get(&item.id).map(|p| p.0.clone())
+    }
+
     fn open(&self, item: &Item, at: f64) -> Option<Source> {
-        let path = self.paths.read().unwrap().get(&item.id).map(|p| p.0.clone())?;
+        let path = self.path(item)?;
         match Source::open(&path, at, RATE) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -546,7 +589,7 @@ impl Engine {
 
     /// The current file will not open: drop it from the queue and move on.
     fn skip_broken(&mut self) {
-        self.feed = None;
+        (self.feed, self.far) = (None, None);
         self.resume_at = 0.0;
         let Some(uid) = self.queue.current().map(|i| i.uid) else { return };
         if self.queue.pos + 1 < self.queue.items.len() {
@@ -560,12 +603,15 @@ impl Engine {
 
     fn set_playing(&mut self, on: bool) {
         let on = on && self.queue.current().is_some();
-        if on && self.feed.is_none() {
+        let was = self.playing;
+        if on && self.feed.is_none() && self.far.is_none() {
             self.playing = true;
             self.load();
+        } else if self.far.is_some() && on != was {
+            if on { self.streams.resume() } else { self.streams.pause() }
         }
         // load() may have given up.
-        self.playing = on && self.feed.is_some();
+        self.playing = on && (self.feed.is_some() || self.far.is_some());
         self.idle_since = Instant::now();
         if let Some(o) = &self.out {
             o.shared.playing.store(self.playing, Release);
@@ -573,6 +619,9 @@ impl Engine {
     }
 
     fn apply_gain(&self) {
+        if self.far.is_some() {
+            self.streams.volume(self.volume * self.volume);
+        }
         if let Some(o) = &self.out {
             // Squared, so the slider feels even to the ear.
             o.shared.gain.store((self.volume * self.volume).to_bits(), Relaxed);
@@ -581,6 +630,9 @@ impl Engine {
 
     /// Close the output when idle, and recover if the device went away.
     fn check_output(&mut self) {
+        if self.far.is_some() {
+            self.out = None;
+        }
         let Some(o) = &self.out else { return };
         let failed = o.shared.failed.load(Acquire);
         if failed || (!self.playing && self.idle_since.elapsed() > IDLE) {
@@ -651,6 +703,8 @@ impl Engine {
             // That song is fully decoded; line up the next one.
             let last = f.segments.back().map(|s| s.item.uid);
             let next = last.and_then(|u| self.queue.after(u)).cloned();
+            // A streamed song starts once this one has been heard out.
+            let next = next.filter(|n| self.path(n).is_none_or(|p| streamed(&p).is_none()));
             let opened = match &next {
                 Some(item) if broken < 50 => self.open(item, 0.0).map(|s| (s, item.clone())),
                 _ => None,
@@ -702,12 +756,8 @@ impl Engine {
         let length = self.paths.read().unwrap().get(&s.item.id).map_or(0.0, |p| p.1);
         if !s.counted && (secs > 30.0 || (length > 0.0 && secs > length / 2.0)) {
             s.counted = true;
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            let mut plays = self.plays.lock().unwrap();
-            let p = plays.entry(s.item.id.clone()).or_default();
-            p.count += 1;
-            p.last = now.map_or(0, |d| d.as_secs());
-            self.dirty = true;
+            let id = s.item.id.clone();
+            self.count(&id);
         }
         if moved {
             if let Some(i) = self.queue.index_of(uid) {
@@ -716,10 +766,56 @@ impl Engine {
             self.changed();
         }
         if ended && self.playing {
-            if let Some(i) = self.queue.current() {
-                (self.on_event)(Event::Heard { id: i.id.clone(), part: 1.0, skipped: false });
-            }
-            self.finish();
+            self.heard_out(uid);
+        }
+    }
+
+    /// The current song played to its end, and nothing was lined up behind it.
+    fn heard_out(&mut self, uid: u64) {
+        if let Some(i) = self.queue.current() {
+            (self.on_event)(Event::Heard { id: i.id.clone(), part: 1.0, skipped: false });
+        }
+        match self.queue.after(uid).and_then(|n| self.queue.index_of(n.uid)) {
+            Some(i) => self.go(i),
+            None => self.finish(),
+        }
+        self.changed();
+    }
+
+    fn count(&mut self, id: &str) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let mut plays = self.plays.lock().unwrap();
+        let p = plays.entry(id.into()).or_default();
+        p.count += 1;
+        p.last = now.map_or(0, |d| d.as_secs());
+        self.dirty = true;
+    }
+
+    /// The same for a streamed song.
+    fn follow_far(&mut self) {
+        let length = self.duration();
+        let Some(f) = self.far.as_mut().filter(|_| self.playing) else { return };
+        let now = self.streams.now();
+        if now.turn != self.turn {
+            return;
+        }
+        let (uid, id) = (f.item.uid, f.item.id.clone());
+        let (began, at) = (now.started && !f.going, now.position());
+        f.going |= now.started;
+        let count = !f.counted && (at > 30.0 || (length > 0.0 && at > length / 2.0));
+        f.counted |= count;
+        if count {
+            self.count(&id);
+        }
+        if let Some(why) = now.failed {
+            eprintln!("{id}: {why}");
+            let from = self.path(&Item { id, uid, auto: false }).and_then(|p| streamed(&p).map(|s| s.0.name())).unwrap_or_default();
+            (self.on_event)(Event::Problem(format!("{from} couldn’t play that song")));
+            self.skip_broken();
+            self.changed();
+        } else if now.ended {
+            self.heard_out(uid);
+        } else if began {
             self.changed();
         }
     }

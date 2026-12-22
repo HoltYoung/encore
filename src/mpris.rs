@@ -1,6 +1,5 @@
 //! Media keys, the GNOME media widget and the lock screen, over MPRIS.
 
-use std::path::PathBuf;
 
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player as Mpris, Time, TrackId};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -13,7 +12,7 @@ pub struct Card {
     pub title: String,
     pub artist: String,
     pub album: String,
-    pub art: Option<PathBuf>,
+    pub art: Option<String>,
 }
 
 pub enum Update {
@@ -116,7 +115,7 @@ async fn show(
             m.set_artist(Some([c.artist]));
             m.set_album(Some(c.album));
             m.set_length(Some(time(s.duration)));
-            m.set_art_url(c.art.map(|a| format!("file://{}", a.display())));
+            m.set_art_url(c.art);
         }
         p.set_metadata(m).await?;
     }

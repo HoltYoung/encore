@@ -1,8 +1,10 @@
+mod browser;
 mod catalog;
 mod decode;
 mod dj;
 mod import;
 mod library;
+mod linked;
 mod matching;
 mod mpris;
 mod player;
@@ -24,6 +26,7 @@ use tauri::{AppHandle, Emitter, Manager, State, http};
 
 use dj::{Discover, Dj, Msg, Wish};
 use library::{Library, Track};
+use linked::{Linked, Service};
 use player::{Cmd, Event, Player, Plays, Snapshot};
 use soulseek::{Ask, Found, Job, Link, News, Soulseek};
 
@@ -72,6 +75,7 @@ struct App {
     discover: Arc<Mutex<Discover>>,
     imports: Arc<Mutex<Vec<dj::Import>>>,
     words: PathBuf,
+    linked: Linked,
 }
 
 /// Latest news from Soulseek, for when the interface (re)loads.
@@ -149,11 +153,32 @@ fn imports(app: State<App>) -> Vec<dj::Import> {
     app.imports.lock().unwrap().clone()
 }
 
+/// Linked Apple Music and Spotify accounts, with their playlists.
+#[tauri::command]
+fn accounts(app: State<App>) -> Vec<linked::View> {
+    app.linked.view()
+}
+
+#[tauri::command]
+fn account(app: State<App>, service: Service, act: String) {
+    match act.as_str() {
+        "link" => app.linked.link(service),
+        "unlink" => app.linked.unlink(service),
+        _ => app.linked.sync(service),
+    }
+}
+
+/// The id to play a song by from a linked account, if one has it.
+#[tauri::command(async)]
+fn stream(app: State<App>, song: catalog::Song) -> Option<String> {
+    app.linked.can_stream().then(|| app.linked.find(&song)).flatten()
+}
+
 /// Show the song in the file manager, or the whole folder if there is no song.
 #[tauri::command(async)]
 fn reveal(app: State<App>, id: Option<String>) -> Result<(), String> {
     let (method, path) = match id {
-        Some(id) => ("ShowItems", app.tracks.read().unwrap().get(&id).ok_or("unknown song")?.path.clone()),
+        Some(id) => ("ShowItems", app.tracks.read().unwrap().get(&id).filter(|t| t.from.is_empty()).ok_or("That song streams from your account, so there is no file")?.path.clone()),
         None => ("ShowFolders", app.folder.clone()),
     };
     let uri = tauri::Url::from_file_path(&path).map_err(|_| "bad path")?;
@@ -269,7 +294,7 @@ fn main() {
         .register_uri_scheme_protocol("art", move |_, req| serve_art(&art_served, req.uri()))
         .invoke_handler(tauri::generate_handler![
             library, player, snapshot, plays, mine, save_mine, lyrics, reveal, catalog, catalog_album, soulseek, online, track_at,
-            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports
+            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports, accounts, account, stream
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -277,13 +302,30 @@ fn main() {
             let paths: player::Paths = Default::default();
             let refresh = {
                 let (tracks, paths) = (tracks.clone(), paths.clone());
-                move |found: Vec<Track>| {
+                move |found: Vec<Track>, far: Vec<Track>| {
+                    let found: Vec<Track> = found.into_iter().chain(far).collect();
                     *paths.write().unwrap() =
                         found.iter().map(|t| (t.id.clone(), (t.path.clone(), t.duration))).collect();
                     *tracks.write().unwrap() = found.into_iter().map(|t| (t.id.clone(), t)).collect();
                 }
             };
-            refresh(lib.scan());
+            // Files and streams change separately; each keeps its latest list.
+            let files = Arc::new(Mutex::new(lib.scan()));
+            let (to_app, held, merge) = (handle.clone(), files.clone(), refresh.clone());
+            let linked = Linked::start(data.join("linked.json"), data.join("linked"), move |songs| {
+                // Not up yet: the lists are read below once it is.
+                let Some(app) = to_app.try_state::<App>() else { return };
+                if songs {
+                    let files = held.lock().unwrap();
+                    merge(files.clone(), app.linked.tracks());
+                    drop(files);
+                    app.player.send(Cmd::LibraryChanged);
+                    app.dj.send(Msg::Library);
+                    let _ = to_app.emit("library", ());
+                }
+                let _ = to_app.emit("accounts", ());
+            });
+            refresh(files.lock().unwrap().clone(), linked.tracks());
 
             let cards = tracks.clone();
             let (to_player, raiser) = (handle.clone(), handle.clone());
@@ -297,7 +339,11 @@ fn main() {
                         title: t.title.clone(),
                         artist: t.artist.clone(),
                         album: t.album.clone(),
-                        art: (!t.art.is_empty()).then(|| art.join(format!("{}-l.jpg", t.art))),
+                        art: match (t.art.is_empty(), t.art_url.is_empty()) {
+                            (false, _) => Some(format!("file://{}", art.join(format!("{}-l.jpg", t.art)).display())),
+                            (_, false) => Some(t.art_url.clone()),
+                            _ => None,
+                        },
                     })
                 },
             );
@@ -305,7 +351,7 @@ fn main() {
             // Listening reports from before the DJ is up wait in this channel.
             let (to_dj, for_dj) = std::sync::mpsc::channel::<Msg>();
             let ears = to_dj.clone();
-            let player = Player::start(paths, data.join("session.json"), move |event| {
+            let player = Player::start(paths, Box::new(linked.clone()), data.join("session.json"), move |event| {
                 match &event {
                     Event::Changed(s) => drop(ears.send(Msg::Player(s.clone()))),
                     Event::Heard { id, part, skipped } => {
@@ -352,10 +398,14 @@ fn main() {
             // Both the folder watcher and the DJ ask for this, one at a time.
             let rescan = {
                 let (scanner, player, handle) = (lib.clone(), player.clone(), handle.clone());
-                let turn = Arc::new(Mutex::new(()));
+                let (turn, files, linked) = (Arc::new(Mutex::new(())), files.clone(), linked.clone());
                 move || {
                     let _turn = turn.lock().unwrap();
-                    refresh(scanner.scan());
+                    let found = scanner.scan();
+                    let mut files = files.lock().unwrap();
+                    *files = found;
+                    refresh(files.clone(), linked.tracks());
+                    drop(files);
                     player.send(Cmd::LibraryChanged);
                     let _ = handle.emit("library", ());
                 }
@@ -373,6 +423,7 @@ fn main() {
                 stash,
                 file: data.join("dj.json"),
                 sound_file: cache.join("sound.json"),
+                linked: linked.clone(),
                 loved,
                 listed,
                 rescan: Box::new(rescan.clone()),
@@ -400,6 +451,7 @@ fn main() {
                 discover,
                 imports,
                 words: cache.join("lyrics"),
+                linked,
             });
 
             lib.watch(move || {
@@ -413,6 +465,7 @@ fn main() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<App>().player.quit();
+                app.state::<App>().linked.quit();
             }
         });
 }
