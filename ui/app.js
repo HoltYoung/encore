@@ -109,10 +109,10 @@ const asked = () => jobs.filter(j => !j.quiet && (!j.stash || j.keep));
 const busyJob = j => !!j && !["done", "failed"].includes(j.state);
 const behind = () => jobs.filter(j => j.stash && !j.keep && busyJob(j));   // suggestions being fetched
 const held = j => stuck() && !j?.web;      // beyond Soulseek, nothing depends on Nicotine+
-const stuck = () => ["restart", "restarting", "starting", "offline", "missing"].includes(link);
+const stuck = () => ["restart", "restarting", "starting", "offline", "missing", "closed"].includes(link);
 const jobFor = key => jobs.find(j => j.key === key);
 const have = key => [landed.get(key), owned.get(key), discover.ready[key]].find(id => id && tracks.has(id));
-const webArt = url => /^https:\/\/cdn-images\.dzcdn\.net\/[\w\/.-]+$/.test(url ?? "") ? `background-image:url(${url})` : "";
+const webArt = url => /^https:\/\/(cdn-images\.dzcdn\.net|[\w-]+\.mzstatic\.com)\/[\w\/.-]+$/.test(url ?? "") ? `background-image:url(${url})` : "";
 const dj = wish => invoke("dj", { wish });
 const soulseek = ask => invoke("soulseek", { ask });
 
@@ -192,6 +192,7 @@ function paintJobs() {
   for (const el of $$("[data-slot]")) paint(el, slot(el.dataset.slot));
   for (const el of $$("[data-mark]", page)) paint(el, mark(el.dataset.mark));
   for (const el of $$("[data-fetching]", page)) paint(el, fetching());
+  for (const el of $$("[data-import]", page)) { const i = imports.find(i => i.id === el.dataset.import); if (i) paint(el, importBar(i)); }
   paintBadge(); paintGetting();
   if (route.view === "downloads") {
     if ($("[data-ids]", page)?.dataset.ids !== jobIds()) return render(true);
@@ -224,7 +225,7 @@ function paintGetting() {
   el.hidden = !s; $("#window").classList.toggle("getting", !!s);
   if (!s) { el.drawn = ""; return; }
   const moving = !held(j) && j?.state === "downloading";
-  const says = { restart: "Nicotine+ has to restart first", restarting: "Restarting Nicotine+…", starting: "Opening Nicotine+…", offline: "Nicotine+ isn’t signed in", missing: "Nicotine+ isn’t set up" }[held(j) ? link : ""]
+  const says = { restart: "Nicotine+ has to restart first", restarting: "Restarting Nicotine+…", starting: "Opening Nicotine+…", offline: "Nicotine+ isn’t signed in", missing: "Nicotine+ isn’t set up", closed: "Nicotine+ is closed" }[held(j) ? link : ""]
     ?? (moving ? `${percent(j)}% of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}` : step(j));
   const h = put(html`<div class="thumb" style="${thumb(s)}">${!thumb(s) && icon("song")}</div><div class="text"><b class="cut">${s.title}</b><span class="sub cut">${says}</span><i class="${moving ? "" : "wait"}"><u style="width:${moving ? percent(j) : 0}%"></u></i></div>
     ${link === "restart" && held(j) && html`<button class="pill" data-act="restart">Restart</button>`}<button class="stop" data-act="web-stop" title="Stop">${icon("x")}</button>`);
@@ -311,10 +312,11 @@ const LINK_NEWS = {
   starting: "Opening Nicotine+ in the background…",
   restart: "Nothing can download yet: Nicotine+ was open before Encore was added to it, and has to restart once. It comes back in the background and carries on with its own downloads.",
   restarting: "Restarting Nicotine+…",
+  closed: "Nicotine+ was closed, so nothing downloads in the background. What’s already here still plays.",
   offline: "Nicotine+ is open but not connected. Open its window and check that you’re signed in.",
   missing: "Encore gets songs through Nicotine+, which isn’t set up on this computer. Install it from nicotine-plus.org, open it once to choose a username, then try again.",
 };
-const linkNews = () => LINK_NEWS[link] && html`<div class="notice" role="status"><span>${LINK_NEWS[link]}</span>${link === "restart" && html`<button class="pill" data-act="restart">Restart Nicotine+</button>`}</div>`;
+const linkNews = () => LINK_NEWS[link] && html`<div class="notice" role="status"><span>${LINK_NEWS[link]}</span>${link === "restart" && html`<button class="pill" data-act="restart">Restart Nicotine+</button>`}${link === "closed" && html`<button class="pill" data-act="open-nicotine">Open Nicotine+</button>`}</div>`;
 const fetchLine = () => html`<div class="fetching" data-fetching>${fetching()}</div>`;
 
 const megabytes = n => `${(n / 1e6).toFixed(1)} MB`;
@@ -345,7 +347,7 @@ const pages = {
     for (const [id] of recent) { const a = T(id).album_id; if (!seen.has(a) && albums.has(a)) { seen.add(a); heard.push(albums.get(a)); } }
     const top = [...recent].sort((a, b) => b[1].count - a[1].count).slice(0, 10).map(([id]) => T(id));
     const added = [...albums.values()].sort((a, b) => b.added - a.added).slice(0, 20);
-    return html`<h1>Home</h1>${["restart", "restarting"].includes(link) && linkNews()}
+    return html`<h1>Home</h1>${["restart", "restarting", "closed"].includes(link) && linkNews()}
       ${heard.length > 0 && html`<h2>Recently Played</h2><div class="shelf">${heard.slice(0, 20).map(albumCard)}</div>`}
       ${discover.picks.length > 0 && html`<h2><button data-go="discover">Picked for You${icon("go")}</button></h2>${fetchLine()}<div class="shelf">${discover.picks.map((p, i) => songCard(p, i, "picks"))}</div>`}
       <h2>Recently Added</h2><div class="shelf">${added.map(albumCard)}</div>
@@ -441,10 +443,24 @@ const pages = {
   playlist(id) {
     const p = playlist(id);
     if (!p) return empty("list", "Playlist not found", "");
-    const ts = alive(p.tracks);
+    const ts = alive(p.tracks), imp = imports.find(i => i.id === id), away = imp ? imp.songs.filter(s => !T(s.track)) : [];
     return html`<div class="hero"><div class="art" style="${artUrl(ts.find(t => t.art), "l")}">${cover(ts.find(t => t.art), "list")}</div><div class="info"><h1>${p.name}</h1><div class="meta">${ts.length ? `${plural(ts.length, "song")}, ${total(ts)}` : "Empty"}</div>
       <div class="actions">${ts.length > 0 && playButtons}<button class="dot" data-act="menu" data-menu="playlist" data-arg="${p.id}" aria-label="More">${icon("more")}</button></div></div></div>
-      ${ts.length ? rows(ts, true) : html`<p class="sub">Drag songs onto the playlist in the sidebar, or right-click a song and choose it there.</p>`}`;
+      ${imp && html`${linkNews()}<div data-import="${imp.id}">${importBar(imp)}</div>`}
+      ${ts.length ? rows(ts, true) : away.length ? "" : html`<p class="sub">Drag songs onto the playlist in the sidebar, or right-click a song and choose it there.</p>`}
+      ${away.length > 0 && html`<h2>Still to Come</h2><div class="webs">${away.slice(0, 300).map(s => webRow(s))}</div>${away.length > 300 && html`<p class="sub">and ${away.length - 300} more</p>`}`}`;
+  },
+  import() {
+    const { busy, error, lists } = incoming;
+    return html`<h1>Import Playlists</h1><p class="sub lead">Bring your playlists over from Apple Music or Spotify. Songs you have are added at once, the rest are downloaded in the background, and your suggestions learn from all of it.</p>
+      <form class="ask-vibe" data-form="import"><svg><use href="#i-list"/></svg><input id="import-link" value="${incoming.link}" placeholder="Paste a playlist link" maxlength="400" spellcheck="false" autocomplete="off"><button class="pill">Find</button></form>
+      <div class="chips"><button data-act="import-file">Choose an exported file instead</button><input type="file" id="import-pick" accept=".csv,.tsv,.txt,.xml,.json" hidden></div>
+      ${busy && html`<p class="sub">Reading the playlist…</p>`}${error && html`<p class="sub">${error}</p>`}
+      ${lists.map((l, n) => { const mine = l.songs.filter(s => have(s.key)).length; return html`<div class="found-list"><div class="top"><div><h2>${l.name}</h2><p class="sub">${plural(l.songs.length, "song")} from ${l.from}${mine > 0 && `, ${mine === l.songs.length ? "all" : mine} already here`}${l.total !== l.songs.length && html`. ${l.total ? `The page only shows ${l.songs.length} of ${l.total}` : "Spotify only shows the first 100"}. For the rest, use an exported file.`}</p></div><button class="pill" data-act="import-start" data-n="${n}">Import</button></div>
+        ${lists.length === 1 && html`<div class="webs">${l.songs.slice(0, 8).map(s => html`<div class="web"><div class="thumb" style="${thumb(s)}">${!thumb(s) && icon("song")}</div><div class="name"><div><b class="cut">${s.title}</b>${explicit(s)}</div><span class="sub cut">${s.artist}</span></div><span class="sub cut">${s.album}</span><span></span><span class="time sub">${s.secs ? clock(s.secs) : ""}</span></div>`)}</div>${l.songs.length > 8 && html`<p class="sub">and ${l.songs.length - 8} more</p>`}`}</div>`; })}
+      ${imports.length > 0 && html`<h2>Coming In</h2>${imports.map(i => html`<div class="coming-in"><button class="cut" data-go="playlist" data-arg="${i.id}"><b>${i.name}</b></button><div data-import="${i.id}">${importBar(i)}</div></div>`)}`}
+      ${!lists.length && !busy && html`<div class="how"><div><h2>Apple Music</h2><p class="sub">Open the playlist in the app or at music.apple.com, choose <b>Share</b>, then <b>Copy Link</b>. If it says the playlist is private, turn on “Show on My Profile and in Search” first. On a Mac or PC, the Music app can also export your whole library as an XML file.</p></div>
+        <div><h2>Spotify</h2><p class="sub">Open the playlist, choose <b>Share</b>, then <b>Copy link to playlist</b>. It has to be public. For more than 100 songs, or your Liked Songs, export a CSV file at exportify.net and choose it here.</p></div></div>`}`;
   },
   search() {
     const words = plain(query).split(/\s+/).filter(Boolean);
@@ -482,12 +498,14 @@ const pages = {
       ${error ? html`<p class="sub">${error}</p>` : songs ? pickRows("album", songs, true) : html`<p class="sub">Loading songs…</p>`}`;
   },
   downloads() {
-    const mine = asked(), ahead = behind(), over = mine.some(j => !busyJob(j));
+    const wanted = new Set(imports.flatMap(i => i.songs.map(s => s.key)));
+    const mine = asked(), ahead = behind(), coming = ahead.filter(j => wanted.has(j.key)), ready = ahead.filter(j => !wanted.has(j.key)), over = mine.some(j => !busyJob(j));
     if (!mine.length && !ahead.length) return html`${linkNews()}<div data-ids="">${empty("get", "No downloads yet", "Search for any song and press the arrow beside it.")}</div>`;
     const jobList = all => html`<div class="jobs">${all.map(j => html`<div class="job" data-key="${j.key}" data-job="${j.id}">${jobBody(j)}</div>`)}</div>`;
     return html`<div class="top"><h1>Downloads</h1>${over && html`<button class="all" data-act="jobs-clear">Clear finished</button>`}</div>${linkNews()}
       <div data-ids="${jobIds()}">${mine.length > 0 && jobList(mine)}
-      ${ahead.length > 0 && html`<h2>Getting Ready</h2><p class="sub lead">Suggested songs, fetched in the background so they start right away. They only join your library if you add them.</p>${jobList(ahead)}`}</div>`;
+      ${coming.length > 0 && html`<h2>For Your Playlists</h2>${jobList(coming)}`}
+      ${ready.length > 0 && html`<h2>Getting Ready</h2><p class="sub lead">Suggested songs, fetched in the background so they start right away. They only join your library if you add them.</p>${jobList(ready)}`}</div>`;
   },
   settings() {
     const d = discover, s = d.settings;
@@ -495,6 +513,7 @@ const pages = {
     return html`<h1>Settings</h1><div class="settings">
       ${toggle("endless", "Endless Play", "When your queue runs out, keep going with songs that fit.")}
       ${toggle("ahead", "Fetch Music Ahead", "Get suggested songs in the background, so they start right away. Songs you don’t keep are deleted after a few days.")}
+      ${toggle("lyrics", "Look Up Lyrics", "Find lyrics on lrclib.net for songs without their own. Asks only while you have lyrics open, and sends just the song’s name and artist.")}
       <div class="setting"><span><b>Space for Fetched Songs</b><span class="sub">${d.bytes ? `${(d.bytes / 1e9).toFixed(2)} GB used.` : "Nothing stored."} ${d.getting ? `Getting ${d.getting} now.` : ""} ${d.note}</span></span><span class="choices">${[1, 2, 5, 10].map(n => html`<button data-act="room" data-n="${n}" aria-pressed="${s.room === n ? "true" : "false"}">${n} GB</button>`)}<button data-act="stash-clear" ${d.bytes ? "" : "disabled"}>Delete All</button></span></div>
       ${toggle("claude", "Understand Moods with Claude", d.has_claude ? "Uses Claude Code on this computer for better mixes on Discover. Only the words you type are sent, never what you listen to. Counts toward your Claude usage." : "Needs Claude Code installed on this computer.", !d.has_claude)}
       </div><p class="sub lead">Your listening history stays on this computer. To find suggestions, Encore looks up artist names in Deezer’s public catalogue and listens to its short previews.</p>
@@ -502,6 +521,74 @@ const pages = {
       <span class="mini" data-theme="${id === "auto" ? (night.matches ? "dark" : "light") : id}"><i></i><span><b></b><u></u><u></u><em></em></span></span>${name}</button>`)}</div>`;
   },
 };
+
+// ---- Playlists from elsewhere ----
+
+let imports = [], incoming = { link: "", busy: false, error: "", lists: [] };
+const importBar = imp => {
+  const n = imp.songs.length, here = imp.songs.filter(s => T(s.track)).length, lost = imp.songs.filter(s => !T(s.track) && s.tried).length;
+  const now = imp.songs.map(s => jobFor(s.key)).filter(busyJob).sort((a, b) => percent(b) - percent(a)), one = now[0], over = here + lost >= n;
+  return html`<div class="bring"><i><u style="width:${here / n * 100}%"></u></i><span>${here} of ${n} here${one && !held(one) && html`<span class="sub"> · Getting “${one.title}”${one.state === "downloading" ? ` ${percent(one)}%` : ""}</span>`}${lost > 0 && html`<span class="sub"> · ${lost} not found</span>`}</span>
+    ${lost > 0 && html`<button data-act="import-again" data-id="${imp.id}">Look Again</button>`}<button data-act="import-stop" data-id="${imp.id}">${over ? "Done" : "Stop"}</button></div>`;
+};
+async function findList(link) {
+  if (!link.trim()) return;
+  incoming = { link, busy: true, error: "", lists: [] }; render(true);
+  try { incoming = { link, busy: false, error: "", lists: [await invoke("import_link", { link })] }; }
+  catch (e) { incoming = { link, busy: false, error: String(e), lists: [] }; }
+  if (route.view === "import") render(true);
+}
+async function readList(file) {
+  incoming = { link: "", busy: true, error: "", lists: [] }; render(true);
+  try {
+    const raw = new Uint8Array(await file.arrayBuffer());
+    // The Music app writes its text files as UTF-16.
+    const kind = raw[0] === 255 && raw[1] === 254 ? "utf-16le" : raw[0] === 254 && raw[1] === 255 ? "utf-16be" : "utf-8";
+    incoming = { link: "", busy: false, error: "", lists: await invoke("import_text", { name: file.name, text: new TextDecoder(kind).decode(raw) }) };
+  } catch (e) { incoming = { link: "", busy: false, error: String(e), lists: [] }; }
+  if (route.view === "import") render(true);
+}
+async function startImport(l) {
+  const id = crypto.randomUUID();
+  mine.playlists.push({ id, name: l.name, tracks: [], placed: [] });
+  await saveMine();
+  incoming.lists = incoming.lists.filter(x => x !== l); if (!incoming.lists.length) incoming.link = "";
+  imports.push({ id, name: l.name, from: l.from, songs: l.songs.map(s => ({ ...s, track: "", tried: 0 })) });
+  dj({ do: "import", import: { id, name: l.name, from: l.from, songs: l.songs } });
+  if (link === "closed") acts["open-nicotine"]();
+  if (incoming.lists.length) { render(true); renderLinks(); toast(`Importing “${l.name}”`); } else go("playlist", id);
+}
+/// Put songs that got here where they belong in their playlist. Once only, so a
+/// song the listener takes out stays out.
+function fillImports() {
+  let changed = false;
+  for (const imp of imports) {
+    const p = playlist(imp.id);
+    if (!p) { dj({ do: "import_stop", id: imp.id }); continue; }
+    const placed = new Set(p.placed ?? []);
+    let after = 0;
+    for (const s of imp.songs) {
+      if (s.track && T(s.track) && !placed.has(s.key)) {
+        if (!p.tracks.includes(s.track)) p.tracks.splice(after, 0, s.track);
+        placed.add(s.key); changed = true;
+      }
+      const at = s.track ? p.tracks.indexOf(s.track) : -1;
+      if (at >= 0) after = at + 1;
+    }
+    p.placed = [...placed];
+    if (imp.songs.every(s => placed.has(s.key))) { delete p.placed; dj({ do: "import_stop", id: imp.id }); toast(`“${p.name}” is all here`); changed = true; }
+  }
+  if (changed) { saveMine(); renderLinks(); }
+  return changed;
+}
+function onImports(next) {
+  imports = next;
+  for (const s of imports.flatMap(i => i.songs)) offers.set(s.key, s);
+  fillImports();
+  if (route.view === "import" && !incoming.busy || route.view === "playlist" && imports.some(i => i.id === route.arg)) keepTyping(); else paintJobs();
+}
+/// Redraw without disturbing someone typing a link.
+function keepTyping() { if (document.activeElement?.id === "import-link") paintJobs(); else render(true); }
 
 const VIBES = ["Late night drive", "Gym hype", "Rainy day", "Cloud rap", "Focus", "House party", "Heartbreak", "Summer"];
 const ago = at => { const d = Math.floor((Date.now() / 1000 - at) / 86400); return d < 1 ? "Today" : d < 2 ? "Yesterday" : d < 14 ? `${d} days ago` : `${Math.round(d / 7)} weeks ago`; };
@@ -561,7 +648,7 @@ const LINKS = [["home", "Home", "home"], ["recent", "Recently Added", "clock"], 
 function renderLinks() {
   const link = (view, arg, name, i) => html`<button class="link ${route.view === view && route.arg === arg ? "on" : ""}" data-go="${view}" ${arg ? html`data-arg="${arg}" data-menu="playlist"` : ""}>${icon(i)}<span class="cut">${name}</span>${view === "downloads" && html`<em class="badge"></em>`}</button>`;
   show($("#links"), html`${link("home", undefined, "Home", "home")}${link("discover", undefined, "Discover", "spark")}<h4>Library</h4>${LINKS.slice(1).map(([v, n, i]) => link(v, undefined, n, i))}
-    <h4>Playlists<button data-act="new-playlist" title="New playlist">${icon("plus")}</button></h4>${mine.playlists.map(p => link("playlist", p.id, p.name, "list"))}<h4></h4>${link("settings", undefined, "Settings", "gear")}`);
+    <h4>Playlists<span><button data-act="import" title="Import from Apple Music or Spotify">${icon("get")}</button><button data-act="new-playlist" title="New playlist">${icon("plus")}</button></span></h4>${mine.playlists.map(p => link("playlist", p.id, p.name, "list"))}<h4></h4>${link("settings", undefined, "Settings", "gear")}`);
   paintBadge();
 }
 
@@ -656,10 +743,26 @@ function parseWords(text) {
 }
 async function loadWords() {
   const id = snap.id;
-  words = { id, lines: null, synced: false, now: -1 };
-  const text = id && T(id)?.has_lyrics ? await invoke("lyrics", { id }) : null;
-  if (snap.id !== id) return;
-  if (text) Object.assign(words, parseWords(text));
+  if (words.id !== id) words = { id, lines: null, synced: false, now: -1 };
+  if (id && T(id)?.has_lyrics && !words.lines) {
+    const text = await invoke("lyrics", { id });
+    if (snap.id !== id) return;
+    if (text) Object.assign(words, parseWords(text));
+  }
+  // Only while someone is looking, and only if the file has no timed ones.
+  const looking = panel === "lyrics" || !$("#full").hidden;
+  if (id && looking && !words.synced && !words.looked && discover.settings.lyrics !== false) {
+    words.looked = true; words.busy = !words.lines; drawWords();
+    let text = null;
+    try { text = await invoke("find_lyrics", { id }); } catch (e) { console.warn("lyrics:", e); }
+    if (snap.id !== id) return;
+    const found = text && parseWords(text);
+    words.busy = false;
+    if (found && (found.synced || !words.lines)) Object.assign(words, found, { online: true });
+  }
+  drawWords();
+}
+function drawWords() {
   $("#full").classList.toggle("wordless", !words.lines);
   $("#f-lyrics").className = `words ${words.synced ? "synced" : "plain"}`;
   show($("#f-lyrics"), wordLines()); $("#f-lyrics").scrollTop = 0;
@@ -691,7 +794,7 @@ function renderPanel() {
   $("#b-lyrics").classList.toggle("on", panel === "lyrics"); $("#b-queue").classList.toggle("on", panel === "queue");
   const body = $("#panel-body");
   if (panel === "lyrics") {
-    show(body, words.lines ? html`<div class="words ${words.synced ? "synced" : "plain"}">${wordLines()}</div>` : html`<div class="empty">${icon("lyrics")}<b>No lyrics</b><span>${snap.id ? "This file doesn’t contain any." : "Play a song to see its lyrics."}</span></div>`);
+    show(body, words.lines ? html`<div class="words ${words.synced ? "synced" : "plain"}">${wordLines()}</div>` : html`<div class="empty">${icon("lyrics")}<b>${words.busy ? "Looking for lyrics…" : "No lyrics"}</b><span>${words.busy ? "" : snap.id ? "Nobody has written them down yet." : "Play a song to see its lyrics."}</span></div>`);
     followWords(position(), true);
   } else if (panel === "queue") {
     const top = body.scrollTop;
@@ -811,6 +914,13 @@ const acts = {
   "endless-off": () => { set({ endless: false }); toast("Endless Play is off. Turn it back on in Settings."); },
   room: b => set({ room: +b.dataset.n }),
   "stash-clear": () => dj({ do: "empty" }),
+  "open-nicotine": () => { link = "starting"; soulseek({ do: "open" }); onLink(); },
+  import: () => go("import"),
+  "import-find": () => findList($("#import-link").value),
+  "import-file": () => $("#import-pick").click(),
+  "import-start": b => startImport(incoming.lists[+b.dataset.n]),
+  "import-again": b => { dj({ do: "import_retry", id: b.dataset.id }); toast("Looking for them again"); },
+  "import-stop": b => dj({ do: "import_stop", id: b.dataset.id }),
   restart: () => {
     link = "restarting"; soulseek({ do: "restart" }); onLink();
     setTimeout(() => { if (link === "restarting") { link = "restart"; onLink(); toast("Nicotine+ didn’t close. Quit it from its own window with Ctrl+Q."); } }, 15000);
@@ -828,7 +938,7 @@ const acts = {
   repeat: () => player("repeat", { mode: { off: "all", all: "one", one: "off" }[snap.repeat] }),
   mute: () => { if (snap.volume > 0) quiet = snap.volume; player("volume", { to: snap.volume > 0 ? 0 : quiet }); },
   back: goBack,
-  full: () => { const f = $("#full"); f.hidden = !f.hidden || !snap.id; if (!f.hidden) followWords(position(), true); },
+  full: () => { const f = $("#full"); f.hidden = !f.hidden || !snap.id; if (!f.hidden) { followWords(position(), true); loadWords(); } },
   love: b => love([b.closest("[data-id]")?.dataset.id ?? snap.id]),
   sort: b => { sort = { by: b.dataset.by, down: sort.by === b.dataset.by && !sort.down }; render(true); },
   menu: b => { const r = b.getBoundingClientRect(); openMenu(b, r.left, r.bottom + 4); },
@@ -838,13 +948,14 @@ const acts = {
   "play-album": b => play(albums.get(b.dataset.id).tracks.map(t => t.id), 0, false),
   "play-all": () => play(list, 0, false), "shuffle-all": () => play(list, null, true),
   "play-row": b => { const r = b.closest(".row"); r.dataset.id === snap.id ? player("toggle") : playRow(r); },
-  "panel-lyrics": () => { panel = panel === "lyrics" ? "" : "lyrics"; renderPanel(); },
+  "panel-lyrics": () => { panel = panel === "lyrics" ? "" : "lyrics"; renderPanel(); loadWords(); },
   "panel-queue": () => { panel = panel === "queue" ? "" : "queue"; renderPanel(); },
 };
 const set = change => dj({ do: "set", settings: { ...discover.settings, ...change } });
 /// Suggested songs play with the rest of their list behind them; others alone.
 const playWeb = el => el.dataset.from ? suggest(el.dataset.from, +el.dataset.i) : get([el.dataset.key], true);
-document.addEventListener("submit", e => { if (e.target.dataset.form === "vibe") { e.preventDefault(); makeVibe($("#vibe").value); } });
+document.addEventListener("submit", e => { const f = e.target.dataset.form; if (!f) return; e.preventDefault(); if (f === "vibe") makeVibe($("#vibe").value); else findList($("#import-link").value); });
+document.addEventListener("change", e => { if (e.target.id === "import-pick" && e.target.files[0]) readList(e.target.files[0]); });
 document.addEventListener("change", e => { const name = e.target.dataset.setting; if (name) set({ [name]: e.target.checked }); });
 function searchFor(q) { $("#search").value = q; $("#search").dispatchEvent(new Event("input", { bubbles: true })); }
 function playRow(r) { const ids = rowList(r); play(ids, ids.indexOf(r.dataset.id)); }
@@ -961,10 +1072,11 @@ listen("player", e => onPlayer(e.payload));
 listen("position", e => { snap.position = e.payload; stamp = performance.now(); });
 listen("problem", e => toast(e.payload));
 listen("discover", e => { const old = discover.coming.join(); onDiscover(e.payload); if (panel === "queue" && old !== discover.coming.join()) renderPanel(); });
-listen("library", async () => { const had = shelf.length; await loadLibrary(); render(true); playArrivals(); renderNow(); tick(); if (panel) renderPanel(); if (shelf.length > had + 1 && had) toast(`${plural(shelf.length - had, "new song")} added`); });
+listen("library", async () => { const had = shelf.length; await loadLibrary(); fillImports(); render(true); playArrivals(); renderNow(); tick(); if (panel) renderPanel(); if (shelf.length > had + 1 && had) toast(`${plural(shelf.length - had, "new song")} added`); });
 
+listen("imports", e => onImports(e.payload));
 listen("jobs", e => onJobs(e.payload));
-function onLink() { if (["home", "search", "webalbum", "webartist", "discover", "downloads", "mix", "past"].includes(route.view)) render(true); paintJobs(); }
+function onLink() { if (["home", "search", "webalbum", "webartist", "discover", "downloads", "mix", "past", "playlist"].includes(route.view)) render(true); paintJobs(); }
 listen("link", e => { link = e.payload; onLink(); });
 listen("found", e => { found = e.payload; if (route.view === "search") render(true); });
 
@@ -974,6 +1086,7 @@ setInterval(async () => { plays = await invoke("plays"); }, 30000);
 render();
 onPlayer(await invoke("snapshot"));
 renderNow(); loadWords();
+try { onImports(await invoke("imports")); } catch (e) { console.warn("imports:", e); }
 try { onDiscover(await invoke("discover")); } catch (e) { console.warn("discover:", e); }
 // Downloads come last: whatever happens there, the player itself is up.
 { const now = await invoke("online"); link = now.link ?? "idle"; found = now.found; await onJobs(now.jobs); onLink(); }

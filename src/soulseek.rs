@@ -68,6 +68,8 @@ pub enum Ask {
     ClearDone,
     /// Quit a Nicotine+ that runs without our plugin; it opens again with it.
     Restart,
+    /// Open Nicotine+ again after it was closed.
+    Open,
 }
 
 enum Msg {
@@ -161,6 +163,8 @@ pub enum Link {
     Starting,
     /// Nicotine+ is open but was started before our plugin was added.
     Restart,
+    /// It was closed after Encore opened it, so Encore leaves it at that.
+    Closed,
     /// Connected, but Nicotine+ is not signed in.
     Offline,
     Online,
@@ -255,7 +259,7 @@ struct Desk {
     /// since, that was on purpose.
     opened_quietly: bool,
     /// Encore asked it to quit and has yet to open it again.
-    reopen: bool,
+    reopen: Option<Instant>,
     /// The tool for looking beyond Soulseek, the library, and where to report.
     web: Option<(PathBuf, PathBuf, Sender<Msg>)>,
 }
@@ -281,7 +285,7 @@ impl Desk {
             jobs_dirty: false,
             outdated: false,
             opened_quietly: false,
-            reopen: false,
+            reopen: None,
             web: None,
         }
     }
@@ -319,7 +323,7 @@ impl Desk {
         match m {
             Msg::Up(stream) => {
                 self.out = Some(stream);
-                (self.launched, self.reopen) = (None, false);
+                (self.launched, self.reopen) = (None, None);
             }
             Msg::Down => {
                 self.out = None;
@@ -492,9 +496,10 @@ impl Desk {
                     self.jobs_dirty = true;
                 }
             }
+            Ask::Open => (self.reopen, self.launched) = (Some(Instant::now()), None),
             Ask::Restart => {
                 if self.link == Link::Restart {
-                    (self.reopen, self.launched) = (true, None);
+                    (self.reopen, self.launched) = (Some(Instant::now()), None);
                     if let Err(e) = self.nicotine.quit() {
                         eprintln!("Nicotine+: {e}");
                     }
@@ -674,7 +679,7 @@ impl Desk {
 
     fn working(&self) -> bool {
         // One that Encore closed is opened again even if nothing needs it.
-        self.reopen || self.jobs.iter().any(|j| !matches!(j.state, State::Done | State::Failed)) || self.digging(Instant::now())
+        self.reopen.is_some() || self.jobs.iter().any(|j| !matches!(j.state, State::Done | State::Failed)) || self.digging(Instant::now())
     }
 
     fn digging(&self, now: Instant) -> bool {
@@ -683,17 +688,19 @@ impl Desk {
     }
 
     fn keep_link(&mut self, now: Instant) {
+        self.reopen.take_if(|t| now.saturating_duration_since(*t) > Duration::from_secs(40));
         // Fetching ahead may open Nicotine+ once, but not keep reopening it.
         let asked = self.digging(now) || self.jobs.iter().any(|j| !j.quiet && !matches!(j.state, State::Done | State::Failed));
-        let may_open = asked || self.reopen || !self.opened_quietly || self.link == Link::Restart;
+        let may_open = asked || self.reopen.is_some() || !self.opened_quietly || self.link == Link::Restart;
         let link = match (&self.out, self.online) {
             (Some(_), _) if self.outdated => Link::Restart,
             (Some(_), true) => Link::Online,
             (Some(_), false) => Link::Offline,
-            _ if !self.working() || !may_open => Link::Idle,
+            _ if !self.working() => Link::Idle,
+            _ if !may_open => Link::Closed,
             _ if self.launched.is_some_and(|l| now - l < Duration::from_secs(30)) => Link::Starting,
             // Look often after asking it to quit, before anything else opens it again.
-            _ if self.checked.is_some_and(|c| now - c < Duration::from_millis(if self.reopen { 400 } else { 2000 })) => self.link,
+            _ if self.checked.is_some_and(|c| now - c < Duration::from_millis(if self.reopen.is_some() { 400 } else { 2000 })) => self.link,
             _ => {
                 self.checked = Some(now);
                 self.opened_quietly = true;

@@ -56,11 +56,13 @@ pub struct Settings {
     pub room: f64,
     /// Let Claude Code, if installed, read vibe requests.
     pub claude: bool,
+    /// Look up lyrics online for songs without any.
+    pub lyrics: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { endless: true, ahead: true, room: 2.0, claude: false }
+        Self { endless: true, ahead: true, room: 2.0, claude: false, lyrics: true }
     }
 }
 
@@ -82,6 +84,12 @@ pub enum Wish {
     Empty,
     /// Look for new suggestions now.
     Refresh,
+    /// Get the songs of a playlist from elsewhere.
+    Import { import: Import },
+    /// Look again for the ones that were not found.
+    ImportRetry { id: String },
+    /// Forget about it; songs that are here stay.
+    ImportStop { id: String },
 }
 
 pub enum Msg {
@@ -97,6 +105,8 @@ pub enum Msg {
     Harvest(Result<Harvest, String>),
     Vibe { text: String, found: Result<(String, Vec<Song>, bool), String> },
     Sound(String, Option<sound::Sound>),
+    /// An imported song under the catalogue's names.
+    Resolved(String, Song),
 }
 
 pub struct Harvest {
@@ -152,6 +162,29 @@ struct Memory {
     harvested: u64,
     /// The artists the last harvest was for.
     seeds: Vec<String>,
+    imports: Vec<Import>,
+}
+
+/// A playlist brought in from elsewhere. The interface keeps the playlist itself,
+/// under the same id, and adds each song as it gets here.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Import {
+    id: String,
+    name: String,
+    from: String,
+    songs: Vec<Item>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Item {
+    #[serde(flatten)]
+    song: Song,
+    /// Library id, once it is here.
+    track: String,
+    /// When it last could not be found.
+    tried: u64,
 }
 
 // ---- What the interface gets ---------------------------------------------
@@ -552,6 +585,7 @@ pub struct Setup {
     /// Re-read the music folders.
     pub rescan: Box<dyn Fn() + Send>,
     pub tell: Box<dyn Fn(Discover) + Send>,
+    pub tell_imports: Box<dyn Fn(Vec<Import>) + Send>,
     pub toast: Box<dyn Fn(String) + Send>,
 }
 
@@ -594,6 +628,11 @@ struct Booth {
     room_checked: Option<Instant>,
     /// Why fetching ahead is on hold.
     hold: String,
+    /// Imported songs being looked up in the catalogue.
+    resolving: HashSet<String>,
+    /// The library or the imports changed since they were compared.
+    unmatched: bool,
+    imports_dirty: bool,
     dirty: bool,
     save: bool,
     has_claude: bool,
@@ -639,6 +678,9 @@ impl Booth {
             offset: local_offset(),
             room_checked: None,
             hold: String::new(),
+            resolving: HashSet::new(),
+            unmatched: true,
+            imports_dirty: true,
             dirty: true,
             save: false,
             has_claude: claude().is_some(),
@@ -673,6 +715,8 @@ impl Booth {
             ticked = Instant::now();
             self.suggest();
             self.keep_going();
+            self.check_hold();
+            self.bring_imports();
             self.fetch_ahead();
             self.hear_more();
             if tidied.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
@@ -681,6 +725,9 @@ impl Booth {
             }
             if std::mem::take(&mut self.dirty) {
                 (self.s.tell)(self.view());
+            }
+            if std::mem::take(&mut self.imports_dirty) {
+                (self.s.tell_imports)(self.m.imports.clone());
             }
             if self.save && saved.elapsed() > Duration::from_secs(3) {
                 (saved, self.save) = (ticked, false);
@@ -695,6 +742,7 @@ impl Booth {
             Msg::Player(s) => self.snap = s,
             Msg::Heard { id, part, skipped } => self.heard(id, part, skipped),
             Msg::Jobs(j) => self.jobs(j),
+            Msg::Resolved(key, song) => self.resolved(key, song),
             Msg::Link(l) => {
                 self.link = l;
                 self.dirty = true;
@@ -783,6 +831,21 @@ impl Booth {
                 self.sweep_strays(Duration::ZERO);
                 self.rescan();
             }
+            Wish::Import { import } => {
+                self.m.imports.retain(|i| i.id != import.id);
+                self.m.imports.push(import);
+                (self.unmatched, self.save) = (true, true);
+            }
+            Wish::ImportRetry { id } => {
+                for i in self.m.imports.iter_mut().filter(|i| i.id == id).flat_map(|i| &mut i.songs) {
+                    i.tried = 0;
+                }
+                (self.unmatched, self.save) = (true, true);
+            }
+            Wish::ImportStop { id } => {
+                self.m.imports.retain(|i| i.id != id);
+                (self.imports_dirty, self.save) = (true, true);
+            }
             Wish::Refresh => {
                 (self.m.picked, self.m.harvested) = (0, 0);
                 self.retry_harvest = None;
@@ -799,6 +862,7 @@ impl Booth {
 
     /// Note which songs are in the library now.
     fn index(&mut self) {
+        self.unmatched = true;
         let tracks = self.s.tracks.read().unwrap();
         self.owned = tracks.values().filter(|t| !t.stash).flat_map(|t| keys_of(t).into_iter().map(|k| (k, t.id.clone()))).collect();
         drop(tracks);
@@ -1024,7 +1088,10 @@ impl Booth {
             let p = plays.get(&m.id)?;
             Some(Evidence { artist: &m.pick.song.artist, plays: p.count, last: p.last, loved: false, owned: false })
         });
-        taste::liked(here.chain(gone), &self.m.listens, now())
+        // Playlists say what someone likes before their songs are here.
+        let listed = self.m.imports.iter().flat_map(|i| &i.songs).filter(|i| i.track.is_empty());
+        let listed = listed.map(|i| Evidence { artist: &i.song.artist, plays: 0, last: 0, loved: false, owned: true });
+        taste::liked(here.chain(gone).chain(listed), &self.m.listens, now())
     }
 
     // ---- Suggesting ----
@@ -1286,24 +1353,16 @@ impl Booth {
         // Someone else's line can take minutes, so it does not hold up the rest.
         let in_line = self.jobs.values().filter(|(s, quiet)| *quiet && *s == State::Waiting).count();
         let most = AT_ONCE + in_line.min(IN_LINE);
+        // Imported playlists have their own turn; suggestions trickle on beside them.
+        let (busy_all, importing) = (busy, self.importing().count());
+        busy -= importing.min(busy);
+        let most = if importing > 0 { 1 } else { most };
         if !self.m.settings.ahead || busy >= most {
             return;
         }
-        if self.room_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-            self.room_checked = Some(Instant::now());
-            let hold = if metered() {
-                "Paused while you’re on a metered connection."
-            } else if disk_free(&self.s.stash).is_some_and(|b| b < DISK_FLOOR) {
-                "Paused because your disk is almost full."
-            } else {
-                ""
-            };
-            self.dirty |= hold != self.hold;
-            self.hold = hold.into();
-        }
         let bytes: u64 = self.m.met.values().filter(|m| !m.file.is_empty()).map(|m| m.bytes).sum();
         // Leave space for what is on the way.
-        let full = bytes + 40_000_000 * (busy as u64 + 1) > (self.m.settings.room * 1e9) as u64;
+        let full = bytes + 40_000_000 * (busy_all as u64 + 1) > (self.m.settings.room * 1e9) as u64;
         if !self.hold.is_empty() || full || matches!(self.link, Link::Missing) || self.next_look.is_some_and(|t| Instant::now() < t) {
             return;
         }
@@ -1317,6 +1376,94 @@ impl Booth {
                 busy += 1;
             }
         }
+    }
+
+    /// Why nothing should be fetched in the background right now, if anything.
+    fn check_hold(&mut self) {
+        if self.room_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.room_checked = Some(Instant::now());
+            let hold = if metered() {
+                "Paused while you’re on a metered connection."
+            } else if disk_free(&self.s.stash).is_some_and(|b| b < DISK_FLOOR) {
+                "Paused because your disk is almost full."
+            } else {
+                ""
+            };
+            self.dirty |= hold != self.hold;
+            self.hold = hold.into();
+        }
+    }
+
+    // ---- Playlists from elsewhere ----
+
+    /// Songs of imported playlists that are being fetched.
+    fn importing(&self) -> impl Iterator<Item = State> {
+        let songs = self.m.imports.iter().flat_map(|i| &i.songs).filter(|i| i.track.is_empty());
+        let keys: HashSet<&String> = songs.map(|i| &i.song.key).collect();
+        let jobs = self.jobs.iter().filter(move |(k, (s, quiet))| *quiet && keys.contains(k) && !matches!(s, State::Done | State::Failed));
+        jobs.map(|(_, (s, _))| *s)
+    }
+
+    fn bring_imports(&mut self) {
+        if self.m.imports.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.unmatched) {
+            self.match_imports();
+        }
+        let (in_line, moving): (Vec<State>, Vec<State>) = self.importing().partition(|s| *s == State::Waiting);
+        if !self.hold.is_empty() || in_line.len() >= IN_LINE || moving.len() + self.resolving.len() >= AT_ONCE {
+            return;
+        }
+        let at = now();
+        let next = (self.m.imports.iter().flat_map(|i| &i.songs))
+            .find(|i| i.track.is_empty() && at.saturating_sub(i.tried) > 2 * DAY && !self.resolving.contains(&i.song.key) && !self.have_or_busy(&i.song.key, true));
+        let Some(song) = next.map(|i| i.song.clone()) else { return };
+        self.resolving.insert(song.key.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let found = crate::import::resolve(&song);
+            let _ = tx.send(Msg::Resolved(song.key, found));
+        });
+    }
+
+    fn resolved(&mut self, key: String, found: Song) {
+        self.resolving.remove(&key);
+        let mut from = None;
+        for i in &mut self.m.imports {
+            for s in i.songs.iter_mut().filter(|s| s.song.key == key) {
+                from = Some(i.name.clone());
+                (s.song.artist_id, s.song.id) = (found.artist_id, found.id);
+                if !found.art.is_empty() {
+                    s.song.art = found.art.clone();
+                }
+            }
+        }
+        // Stopped in the meantime, perhaps.
+        let Some(from) = from else { return };
+        self.imports_dirty = true;
+        self.order(&Pick { song: Song { key, ..found }, why: format!("From {from}"), score: 0.5, familiar: true }, true);
+    }
+
+    /// Note which imported songs are here, and make fetched ones stay.
+    fn match_imports(&mut self) {
+        let mut imports = std::mem::take(&mut self.m.imports);
+        for i in imports.iter_mut().flat_map(|i| &mut i.songs) {
+            let full = catalog::key(&i.song.title, &i.song.artist);
+            let id = self.id_of(&i.song.key).or_else(|| self.id_of(&full)).unwrap_or_default();
+            if !id.is_empty() {
+                i.track = id;
+            } else if !i.track.is_empty() && !self.s.tracks.read().unwrap().contains_key(&i.track) {
+                i.track.clear();
+            }
+        }
+        let stay: Vec<String> = imports.iter().flat_map(|i| &i.songs).filter(|i| !i.track.is_empty()).map(|i| i.track.clone()).collect();
+        self.m.imports = imports;
+        for id in stay {
+            self.keep(&id);
+        }
+        // Keeping changes the library, but not which songs are here.
+        (self.unmatched, self.imports_dirty, self.save) = (false, true, true);
     }
 
     fn jobs(&mut self, jobs: Vec<Job>) {
@@ -1341,6 +1488,10 @@ impl Booth {
     fn missed(&mut self, key: &str, title: &str, quiet: bool) {
         if let Some(m) = self.m.met.get_mut(key) {
             (m.failed, m.source) = (now(), None);
+        }
+        for i in self.m.imports.iter_mut().flat_map(|i| &mut i.songs).filter(|i| i.song.key == key) {
+            i.tried = now();
+            self.imports_dirty = true;
         }
         self.save = true;
         let first = self.waiting.first.iter().any(|k| k == key);
@@ -1389,7 +1540,7 @@ impl Booth {
             self.delete(std::slice::from_ref(&j.key));
             return self.missed(&j.key, &song.title, j.quiet);
         }
-        if j.keep {
+        if j.keep || self.m.imports.iter().flat_map(|i| &i.songs).any(|i| i.song.key == j.key) {
             self.keep(&id);
         }
         self.arrived();

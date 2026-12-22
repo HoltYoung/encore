@@ -1,6 +1,7 @@
 mod catalog;
 mod decode;
 mod dj;
+mod import;
 mod library;
 mod matching;
 mod mpris;
@@ -12,6 +13,7 @@ mod sound;
 mod store;
 mod taste;
 mod web;
+mod words;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -53,6 +55,9 @@ struct Playlist {
     id: String,
     name: String,
     tracks: Vec<String>,
+    /// Songs of an import that were added already, so removing one sticks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placed: Vec<String>,
 }
 
 struct App {
@@ -65,6 +70,8 @@ struct App {
     online: Arc<Mutex<Online>>,
     dj: Dj,
     discover: Arc<Mutex<Discover>>,
+    imports: Arc<Mutex<Vec<dj::Import>>>,
+    words: PathBuf,
 }
 
 /// Latest news from Soulseek, for when the interface (re)loads.
@@ -118,6 +125,28 @@ fn save_mine(app: State<App>, mine: Mine) {
 fn lyrics(app: State<App>, id: String) -> Option<String> {
     let path = app.tracks.read().unwrap().get(&id)?.path.clone();
     library::lyrics(&path)
+}
+
+/// Lyrics from the internet, for a song without its own.
+#[tauri::command(async)]
+fn find_lyrics(app: State<App>, id: String) -> Option<String> {
+    let track = app.tracks.read().unwrap().get(&id)?.clone();
+    words::find(&track, &app.words)
+}
+
+#[tauri::command(async)]
+fn import_link(link: String) -> Result<import::List, String> {
+    import::link(&link)
+}
+
+#[tauri::command(async)]
+fn import_text(name: String, text: String) -> Result<Vec<import::List>, String> {
+    import::text(&name, &text)
+}
+
+#[tauri::command]
+fn imports(app: State<App>) -> Vec<dj::Import> {
+    app.imports.lock().unwrap().clone()
 }
 
 /// Show the song in the file manager, or the whole folder if there is no song.
@@ -240,7 +269,7 @@ fn main() {
         .register_uri_scheme_protocol("art", move |_, req| serve_art(&art_served, req.uri()))
         .invoke_handler(tauri::generate_handler![
             library, player, snapshot, plays, mine, save_mine, lyrics, reveal, catalog, catalog_album, soulseek, online, track_at,
-            catalog_artist, dj, discover
+            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -332,6 +361,8 @@ fn main() {
                 }
             };
             let discover = Arc::new(Mutex::new(Discover::default()));
+            let imports = Arc::new(Mutex::new(vec![]));
+            let (ui_imports, shown_imports) = (handle.clone(), imports.clone());
             let (ui, shown, toaster) = (handle.clone(), discover.clone(), handle.clone());
             let Msg::Mine { loved, listed } = mine.news() else { unreachable!("news() says Mine") };
             let dj = dj::start(dj::Setup {
@@ -349,6 +380,10 @@ fn main() {
                     let _ = ui.emit("discover", &view);
                     *shown.lock().unwrap() = view;
                 }),
+                tell_imports: Box::new(move |all| {
+                    let _ = ui_imports.emit("imports", &all);
+                    *shown_imports.lock().unwrap() = all;
+                }),
                 toast: Box::new(move |text| drop(toaster.emit("problem", text))),
             });
             let relay = dj.clone();
@@ -363,6 +398,8 @@ fn main() {
                 online,
                 dj: dj.clone(),
                 discover,
+                imports,
+                words: cache.join("lyrics"),
             });
 
             lib.watch(move || {
