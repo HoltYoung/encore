@@ -61,6 +61,17 @@ Your listening history never leaves your computer.
 
 ![Six of the twelve themes: Ocean, Paper, Neon, Rosé, Forest and Midnight](docs/themes.webp)
 
+## Install
+
+```sh
+git clone https://github.com/HoltYoung/encore && cd encore
+curl -LO https://github.com/HoltYoung/encore/releases/latest/download/encore-linux-x86_64
+./install.sh encore-linux-x86_64
+```
+
+For 64-bit Intel and AMD computers with glibc 2.39 or newer (Fedora 40, Ubuntu 24.04 and later) and WebKitGTK 4.1
+(`webkit2gtk4.1` on Fedora, `libwebkit2gtk-4.1-0` on Ubuntu). Only tried on Fedora 45 so far.
+
 ## Requirements
 
 Linux, with Nicotine+ installed (Flatpak or regular package) and signed in once. Encore adds a small
@@ -73,6 +84,7 @@ Song names, artwork, previews and lengths come from Deezer's public catalogue, w
 and the names of artists and songs Encore looks up for suggestions. Linked accounts need Google Chrome (or Brave, Edge, Vivaldi):
 Encore runs a separate, hidden one that holds the sign-in and plays the services' own web players. Passwords are typed on their
 pages and never reach Encore. This is unofficial, may be against their terms, and can stop working when they change something.
+Apple Music has been used with a real account; Spotify has not been tried signed in yet, so expect rough edges there.
 Lyrics are looked up on lrclib.net while
 you have them open, by song and artist name; Settings turns that off. Songs Soulseek doesn't have are looked up on YouTube and SoundCloud;
 mind their terms and your local law. Fetching ahead pauses on metered connections and when the disk is nearly full.
