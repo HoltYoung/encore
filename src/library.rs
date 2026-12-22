@@ -41,6 +41,9 @@ pub struct Track {
     /// Average artwork colour, "r,g,b".
     pub tint: String,
     pub added: u64,
+    /// Fetched ahead of time by the DJ: playable, but not part of the library.
+    #[serde(default)]
+    pub stash: bool,
     mtime: u64,
     size: u64,
 }
@@ -52,9 +55,12 @@ struct Cache {
 }
 
 /// FNV-1a: ids must stay the same between runs, which std's hasher won't promise.
+pub fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
 fn hash(bytes: &[u8]) -> String {
-    let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
-    format!("{h:016x}")
+    format!("{:016x}", fnv(bytes))
 }
 
 /// A song's id comes from where it sits in the music folder.
@@ -65,14 +71,16 @@ pub fn track_id(root: &Path, path: &Path) -> String {
 pub struct Library {
     pub root: PathBuf,
     pub art_dir: PathBuf,
+    /// Songs fetched ahead of time wait here until kept or cleaned up.
+    pub stash: PathBuf,
     cache_file: PathBuf,
 }
 
 impl Library {
-    pub fn new(root: PathBuf, cache_dir: &Path) -> Self {
+    pub fn new(root: PathBuf, stash: PathBuf, cache_dir: &Path) -> Self {
         let art_dir = cache_dir.join("art");
         let _ = std::fs::create_dir_all(&art_dir);
-        Self { root, art_dir, cache_file: cache_dir.join("library.json") }
+        Self { root, art_dir, stash, cache_file: cache_dir.join("library.json") }
     }
 
     /// Bring the library up to date. Only new or changed files are opened.
@@ -81,9 +89,11 @@ impl Library {
         let fresh = cache.version == CACHE_VERSION;
         let known: HashMap<PathBuf, Track> =
             cache.tracks.into_iter().filter(|_| fresh).map(|t| (t.path.clone(), t)).collect();
+        // Only the top of the stash: half-arrived songs sit in a folder inside it.
         let files: Vec<PathBuf> = walkdir::WalkDir::new(&self.root)
             .follow_links(true)
             .into_iter()
+            .chain(walkdir::WalkDir::new(&self.stash).max_depth(1))
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file() && is_audio(e.path()))
             .map(|e| e.into_path())
@@ -136,7 +146,11 @@ impl Library {
     }
 
     fn read(&self, path: &Path) -> Track {
-        let mut t = Track { id: track_id(&self.root, path), path: path.into(), ..Default::default() };
+        // Named from inside its folder, so a song keeps its id when it moves from
+        // the stash to the library.
+        let stash = path.starts_with(&self.stash);
+        let id = track_id(if stash { &self.stash } else { &self.root }, path);
+        let mut t = Track { id, path: path.into(), stash, ..Default::default() };
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut picture = None;

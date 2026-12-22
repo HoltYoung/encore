@@ -9,7 +9,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::library::guess_from_name;
 
 /// One file someone is sharing.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct File {
     pub user: String,
     /// Windows-style path, exactly as shared.
@@ -77,6 +78,40 @@ pub fn without_guests(title: &str) -> String {
         }
     }
     title.to_string()
+}
+
+/// Words that say which release a song is from, not that it is another song.
+const SAME_SONG: &[&str] = &[
+    "original", "remaster", "remastered", "version", "explicit", "deluxe", "mono", "stereo", "bonus", "from", "theme",
+    "edit", "mastered", "anniversary",
+];
+
+/// "Say It Ain't So (Original Mix)" and "Dreams - 2004 Remaster" are shared under
+/// their plain names. "Umbrella (Remix)" is another song and stays as it is.
+pub fn plain_title(title: &str) -> String {
+    let title = without_guests(title);
+    let label = |part: &str| {
+        let part = fold(part);
+        let mut words = part.split(' ');
+        part.split(' ').any(|w| SAME_SONG.contains(&w)) && !words.any(|w| OTHER_VERSIONS.contains(&w))
+    };
+    let mut out = title.clone();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let mut from = 0;
+        while let Some(a) = out[from..].find(open).map(|i| i + from) {
+            let b = out[a..].find(close).map_or(out.len(), |i| a + i + 1);
+            if label(&out[a..b]) {
+                out.replace_range(a..b, "");
+            } else {
+                from = b;
+            }
+        }
+    }
+    if let Some(i) = out.rfind(" - ").filter(|i| label(&out[*i..])) {
+        out.truncate(i);
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squash(&out).is_empty() { title } else { out }
 }
 
 /// A different recording altogether, unless the wanted title says so too.
@@ -172,7 +207,7 @@ fn length_gap(a: Option<u32>, b: u32) -> Option<u32> {
 
 /// Score a file as a copy of `want`; `None` if it is some other song.
 pub fn score(want: &Want, file: &File) -> Option<f64> {
-    let title = fold(&without_guests(&want.title));
+    let title = fold(&plain_title(&want.title));
     if title.is_empty() {
         return None;
     }
@@ -195,6 +230,14 @@ pub fn score(want: &Want, file: &File) -> Option<f64> {
         Some(3..=5) => 12.0,
         _ => 0.0,
     };
+    let full = fold(&without_guests(&want.title));
+    if full != title && !full.split(' ').all(|w| in_stem.contains(w)) {
+        // The file doesn't say which version it is, so its length has to.
+        if gap.is_some_and(|g| g > 5) {
+            return None;
+        }
+        total -= 6.0;
+    }
 
     let artist = squash(&want.artist);
     if !artist.is_empty() && !path.contains(&artist) {
@@ -232,7 +275,7 @@ pub fn score(want: &Want, file: &File) -> Option<f64> {
     if !album.is_empty() && folders.replace(' ', "").contains(&album) {
         total += 6.0;
     }
-    if squash(&guess_from_name(file.stem()).title) == tight {
+    if squash(&plain_title(&guess_from_name(file.stem()).title)) == tight {
         total += 12.0;
     }
     Some(total + file.worth())
@@ -352,6 +395,28 @@ mod tests {
         assert!(score(&accents, &file("Beyonce\\Deja vu.mp3", 240, 320)).is_some());
         assert!(score(&want("poster boy", "2hollis", "2", 121), &file("2hollis\\posterboy.mp3", 121, 320)).is_some());
         assert!(score(&want("Praise the Lord", "A$AP Rocky", "", 205), &file("ASAP Rocky - Praise The Lord.mp3", 205, 320)).is_some());
+    }
+
+    #[test]
+    fn release_labels_do_not_hide_a_song() {
+        for (full, plain) in [
+            ("Say It Ain't So (Original Mix)", "Say It Ain't So"),
+            ("Dreams - 2004 Remaster", "Dreams"),
+            ("I'm Alright (Theme from \"Caddyshack\")", "I'm Alright"),
+            ("Telephone (feat. Beyoncé) [Radio Edit]", "Telephone"),
+            ("Umbrella (Remix)", "Umbrella (Remix)"),
+            ("Creep (Live Version)", "Creep (Live Version)"),
+            ("Runaway (Part 2)", "Runaway (Part 2)"),
+            ("(Original)", "(Original)"),
+        ] {
+            assert_eq!(plain_title(full), plain);
+        }
+        let want = Want { title: "Say It Ain't So (Original Mix)".into(), artist: "Weezer".into(), album: String::new(), secs: 258 };
+        let file = |path: &str, secs| File { path: path.into(), secs: Some(secs), size: 9_000_000, free: true, ..Default::default() };
+        let plain = score(&want, &file("Weezer\\04 Say It Ain't So.mp3", 258)).unwrap();
+        assert!(score(&want, &file("Weezer\\Say It Ain't So (Original Mix).mp3", 258)).unwrap() > plain);
+        assert!(score(&want, &file("Weezer\\Say It Ain't So.mp3", 268)).is_none());
+        assert!(score(&want, &file("Weezer\\Say It Ain't So (Live).mp3", 258)).is_none());
     }
 
     #[test]

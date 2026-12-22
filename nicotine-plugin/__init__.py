@@ -3,9 +3,9 @@
 Speaks one JSON object per line over a Unix socket in Nicotine+'s data folder.
 
 Encore sends:   {"op": "search", "id": n, "text": "..."}   {"op": "forget", "id": n}
-                {"op": "download", "user", "path", "size", "attrs"}
+                {"op": "download", "user", "path", "size", "attrs", "folder"?, "quiet"?}
                 {"op": "cancel", "user", "path"}
-We send:        {"ev": "status", "online": bool}
+We send:        {"ev": "status", "version": n, "online": bool}
                 {"ev": "files", "id": n, "user", "free", "speed", "queue", "files": [[path, size, attrs], ...]}
                 {"ev": "transfer", "user", "path", "status", "done", "size", "speed", "queue"}
                 {"ev": "finished", "user", "path", "file"}
@@ -32,6 +32,7 @@ from pynicotine.transfers import TransferStatus
 
 AUDIO = (".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aif", ".aiff", ".wma", ".ape", ".wv", ".alac")
 FILES_PER_USER = 60
+VERSION = 2
 
 
 def on_main_thread(function, *args):
@@ -104,6 +105,8 @@ class Plugin(BasePlugin):
         self.clients = []
         self.searches = {}   # Soulseek token -> (client, Encore's search id)
         self.ours = set()    # (user, path) downloads Encore asked for
+        self.quiet = set()   # The ones fetched ahead of time: no pop-ups, no list entries
+        self.notify = None   # Nicotine+'s own notification function while ours stands in
         self.last_sent = {}  # (user, path) -> time of the last progress message
         self.server = None
         self.socket_path = os.path.join(config.data_folder_path, "encore.sock")
@@ -134,7 +137,23 @@ class Plugin(BasePlugin):
         events.connect("server-login", self.on_status)
         events.connect("server-disconnect", self.on_status)
 
+        # Dozens of songs nobody asked for by hand should not each announce themselves
+        notifications = type(core.notifications)
+        self.notify = original = notifications.show_download_notification
+        quiet = self.quiet
+
+        def show_download_notification(this, message, *args, **kwargs):
+            if "encore-stash" in message or any(path.rsplit("\\", 1)[-1] in message for _user, path in quiet):
+                return
+            original(this, message, *args, **kwargs)
+
+        notifications.show_download_notification = show_download_notification
+
     def disable(self):
+
+        if self.notify is not None:
+            type(core.notifications).show_download_notification = self.notify
+            self.notify = None
 
         server, self.server = self.server, None
 
@@ -197,7 +216,8 @@ class Plugin(BasePlugin):
                 self.forget(token)
 
         elif operation == "download":
-            self.download(str(message["user"]), str(message["path"]), int(message["size"]), message.get("attrs"))
+            self.download(str(message["user"]), str(message["path"]), int(message["size"]), message.get("attrs"),
+                          message.get("folder"), bool(message.get("quiet")))
 
         elif operation == "cancel":
             transfer = self.transfer(str(message["user"]), str(message["path"]))
@@ -215,7 +235,7 @@ class Plugin(BasePlugin):
 
     @staticmethod
     def status():
-        return {"ev": "status", "online": core.users.login_status != UserStatus.OFFLINE}
+        return {"ev": "status", "version": VERSION, "online": core.users.login_status != UserStatus.OFFLINE}
 
     def on_status(self, *_args):
         # Let Nicotine+ finish updating itself first
@@ -261,10 +281,11 @@ class Plugin(BasePlugin):
                 "speed": msg.ulspeed or 0, "queue": msg.inqueue or 0, "files": files
             })
 
-    def download(self, user, path, size, attrs):
+    def download(self, user, path, size, attrs, folder=None, quiet=False):
 
         attributes = {int(k): int(v) for k, v in (attrs or {}).items()}
         self.ours.add((user, path))
+        (self.quiet.add if quiet else self.quiet.discard)((user, path))
         transfer = self.transfer(user, path)
 
         if transfer is not None and transfer.status == TransferStatus.FINISHED:
@@ -273,14 +294,14 @@ class Plugin(BasePlugin):
             transfer = None
 
         if transfer is None:
-            core.downloads.enqueue_download(user, path, size=size, file_attributes=attributes)
+            core.downloads.enqueue_download(user, path, folder_path=folder, size=size, file_attributes=attributes)
             transfer = self.transfer(user, path)
         else:
             core.downloads.retry_download(transfer)
 
         if transfer is None:
             # Cleared itself on completion: the file was already there
-            self.finished(user, path, self.complete_path(user, path, size))
+            self.finished(user, path, self.complete_path(user, path, size, folder))
             return
 
         self.report(transfer)
@@ -296,7 +317,18 @@ class Plugin(BasePlugin):
     def finished(self, user, path, file_path):
         self.ours.discard((user, path))
         self.last_sent.pop((user, path), None)
+
+        if (user, path) in self.quiet:
+            # Once Nicotine+ is done with it, take it off the download list
+            on_main_thread(self.tidy, user, path)
+
         self.tell({"ev": "finished", "user": user, "path": path, "file": file_path})
+
+    def tidy(self, user, path):
+        self.quiet.discard((user, path))
+        transfer = self.transfer(user, path)
+        if transfer is not None and transfer.status == TransferStatus.FINISHED:
+            core.downloads.clear_downloads([transfer])
 
     def report(self, transfer):
         self.tell({

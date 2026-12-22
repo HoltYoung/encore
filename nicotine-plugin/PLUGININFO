@@ -1,4 +1,4 @@
-Version = "1"
+Version = "2"
 Authors = ["Encore"]
 Name = "Encore"
 Description = "Lets the Encore music player search and download through this Nicotine+. It listens on a private socket file that only your own user account can open."

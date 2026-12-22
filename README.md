@@ -14,7 +14,29 @@
   or stalls, it moves on to the next person. Double-click to play as soon as it lands.
 - **Whole albums**, from one person's folder where possible.
 - **Shared-file search** for leaks and rarities: thousands of files folded into one line per song.
-- **Twelve themes**, under Theme in the sidebar.
+- **Twelve themes**, under Settings.
+
+## Discover
+
+![Discover page with a weekly mix and picked songs](docs/discover.webp)
+
+- **Picks that fit you**, each with its reason. Encore looks at what you play, replay, favourite and skip,
+  and at which artists several of your favourites have in common. A few long shots keep it interesting.
+- **No waiting.** Suggested songs are fetched before you press play, slowly and behind your own downloads.
+- **It cleans up after itself.** Fetched songs live in a temporary space (2 GB unless you change it). Skipped ones
+  go after a few hours, played ones after three days, unplayed ones after two weeks. Favourite a song,
+  add it to a playlist or play it three times and it moves to your library for good.
+- **Played Before** remembers every suggested song you heard. One click gets a deleted one back,
+  from the same person if they are online.
+- **Endless Play** carries on when your queue runs out, matching artists and sound. Skip something and it changes course.
+- **Your Weekly Mix**: 30 new songs every Monday. **New Releases** from artists you play.
+- **Describe a mood**, like "late night drive but aggressive". Encore combines songs people put on playlists by that
+  name with songs from your taste that *sound* right: it measures tempo, energy and brightness itself. If you have
+  [Claude Code](https://claude.com/claude-code), you can let Claude read your description instead (off by default; only the words you type are sent).
+
+![A mix made from the words "Late night drive", with Endless Play in the queue](docs/mood.webp)
+
+Your listening history never leaves your computer.
 
 ## Screenshots
 
@@ -36,7 +58,8 @@ in the background when needed. If it was already open the first time, quit it on
 
 Windows and macOS are not supported yet.
 
-Song names, artwork and lengths come from Deezer's public catalogue, which receives the words you search for.
+Song names, artwork, previews and lengths come from Deezer's public catalogue, which receives the words you search for
+and the names of artists and songs Encore looks up for suggestions. Fetching ahead pauses on metered connections and when the disk is nearly full.
 Only download and share what you have the right to.
 
 ## Using it
@@ -45,8 +68,8 @@ Only download and share what you have the right to.
   `rust cargo gcc cmake webkit2gtk4.1-devel alsa-lib-devel dbus-devel openssl-devel`.
   `./build-on-rig.sh` does the same on another computer over SSH, in a throwaway container.
 - **Another folder**: `encore /path/to/music`, or `{"folder": "/path"}` in `~/.config/encore/config.json`.
-- **Your data**: playlists and favourites in `~/.local/share/encore/mine.json`; the queue and play counts in `session.json` beside it. `~/.cache/encore` can be deleted at any time.
-- **Music files are only ever read**, never changed.
+- **Your data**: playlists and favourites in `~/.local/share/encore/mine.json`; the queue and play counts in `session.json` and suggestions and listening history in `dj.json` beside it. `~/.cache/encore` can be deleted at any time.
+- **Your music files are only ever read**, never changed or deleted. Only songs Encore fetched by itself get their labels tidied and are cleaned up; they wait in `encore-stash` in Nicotine+'s data folder.
 
 | Keys | |
 |---|---|
@@ -61,7 +84,8 @@ Only download and share what you have the right to.
 ffmpeg for formats it lacks), `library.rs` scans and watches the folder, `mpris.rs`
 handles media keys, and `ui/` is the interface. `catalog.rs` looks songs up, `matching.rs` decides which shared
 file is the right song and the best copy, `soulseek.rs` runs searches and downloads, and
-`nicotine-plugin/` is the part that lives inside Nicotine+.
+`nicotine-plugin/` is the part that lives inside Nicotine+. `taste.rs` decides what you might like, `sound.rs` measures how
+songs sound, and `dj.rs` fetches ahead, keeps the queue going and cleans up.
 
 Tests: `cargo test`. Set `ENCORE_TEST_LIBRARY=/path/to/music` to also compare every
 song in that folder with ffmpeg's decoding.

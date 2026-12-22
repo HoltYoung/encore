@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::matching::{File, Group, Want, fold, group, score, squash, without_guests};
+use crate::matching::{File, Group, Want, fold, group, score, squash, plain_title, without_guests};
 
 const APP: &str = "org.nicotine_plus.Nicotine";
 const PLUGIN: &str = "encore_bridge";
@@ -24,6 +24,12 @@ const SEARCHES: usize = 28;
 const SEARCH_WINDOW: Duration = Duration::from_secs(220);
 /// Give up on someone who neither sends nor refuses.
 const STALL: Duration = Duration::from_secs(25);
+/// Fetching ahead gives up on a song after this long in someone's line.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// Fetching ahead leaves this many searches free for the listener.
+const RESERVED: usize = 12;
+/// The plugin version this build needs.
+const PLUGIN_VERSION: u64 = 2;
 const MAX_FILES: usize = 6000;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -34,6 +40,12 @@ pub struct Order {
     #[serde(flatten)]
     pub want: Want,
     pub art: String,
+    /// Fetched ahead of time: waits behind anything the listener asked for.
+    pub quiet: bool,
+    /// Goes to the stash instead of the library.
+    pub stash: bool,
+    /// Where it came from last time, tried first.
+    pub source: Option<File>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +95,15 @@ pub struct Job {
     pub label: String,
     /// The finished file.
     pub file: Option<PathBuf>,
+    pub quiet: bool,
+    pub stash: bool,
+    /// Asked for from the search page too while on its way to the stash.
+    pub keep: bool,
+    /// The copy being fetched.
+    #[serde(skip)]
+    pub current: Option<File>,
+    #[serde(skip)]
+    since: Instant,
     #[serde(skip)]
     want: Want,
     /// Songs ordered together, so an album comes from one folder if possible.
@@ -94,8 +115,6 @@ pub struct Job {
     tries: VecDeque<String>,
     #[serde(skip)]
     copies: VecDeque<File>,
-    #[serde(skip)]
-    current: Option<File>,
     #[serde(skip)]
     tried: HashSet<(String, String)>,
     #[serde(skip)]
@@ -202,6 +221,11 @@ struct Desk {
     groups: Vec<Group>,
     dig_dirty: bool,
     jobs_dirty: bool,
+    /// The running Nicotine+ still has an older plugin loaded.
+    outdated: bool,
+    /// Nicotine+ was already opened once just to fetch ahead. If it was closed
+    /// since, that was on purpose.
+    opened_quietly: bool,
 }
 
 impl Desk {
@@ -223,6 +247,8 @@ impl Desk {
             groups: vec![],
             dig_dirty: false,
             jobs_dirty: false,
+            outdated: false,
+            opened_quietly: false,
         }
     }
 
@@ -264,6 +290,7 @@ impl Desk {
             Msg::Down => {
                 self.out = None;
                 self.online = false;
+                self.outdated = false;
                 self.sent.clear();
                 // Nicotine+ keeps its own download list, so ask again once it is back.
                 for p in self.pools.values_mut() {
@@ -286,13 +313,24 @@ impl Desk {
                     .map(|s| format!("{} {}", s.want.artist, without_guests(&s.want.album)))
                     .map(|text| self.search(text));
                 for order in songs {
-                    if self.jobs.iter().any(|j| j.key == order.key && !matches!(j.state, State::Failed | State::Done)) {
+                    let active = |j: &&mut Job| j.key == order.key && !matches!(j.state, State::Failed | State::Done);
+                    if let Some(j) = self.jobs.iter_mut().find(active) {
+                        j.quiet &= order.quiet;
+                        j.keep |= j.stash && !order.stash;
                         continue;
                     }
                     self.jobs.retain(|j| j.key != order.key);
                     let mut job = self.job(order.key, order.want, order.art, batch);
+                    (job.quiet, job.stash) = (order.quiet, order.stash);
                     job.tries = queries(&job.want);
                     job.pools = shared.into_iter().collect();
+                    if let Some(file) = order.source {
+                        // Known from last time, so no need to search first.
+                        job.copies.push_back(file);
+                        self.jobs.push(job);
+                        self.next_copy(self.jobs.len() - 1);
+                        continue;
+                    }
                     if shared.is_none() && let Some(text) = job.tries.pop_front() {
                         job.pools.push(self.search(text));
                     }
@@ -335,6 +373,7 @@ impl Desk {
                     let old = self.jobs.remove(i);
                     let batch = self.id();
                     let mut job = self.job(old.key, old.want, old.art, batch);
+                    job.stash = old.stash;
                     job.tries = queries(&job.want);
                     if let Some(text) = job.tries.pop_front() {
                         job.pools.push(self.search(text));
@@ -344,7 +383,7 @@ impl Desk {
                 }
             }
             Ask::ClearDone => {
-                self.jobs.retain(|j| !matches!(j.state, State::Done | State::Failed));
+                self.jobs.retain(|j| j.quiet || !matches!(j.state, State::Done | State::Failed));
                 self.jobs_dirty = true;
             }
         }
@@ -365,6 +404,10 @@ impl Desk {
             speed: 0,
             label: String::new(),
             file: None,
+            quiet: false,
+            stash: false,
+            keep: false,
+            since: Instant::now(),
             want,
             batch,
             pools: vec![],
@@ -402,6 +445,10 @@ impl Desk {
         match v["ev"].as_str().unwrap_or_default() {
             "status" => {
                 self.online = v["online"].as_bool().unwrap_or(false);
+                self.outdated = v["version"].as_u64().unwrap_or(1) < PLUGIN_VERSION;
+                if self.outdated && let Err(e) = self.nicotine.install_plugin() {
+                    eprintln!("Nicotine+ plugin: {e}");
+                }
             }
             "files" => {
                 let id = v["id"].as_u64().unwrap_or(0);
@@ -480,7 +527,7 @@ impl Desk {
 
     fn tick(&mut self, now: Instant) {
         self.keep_link(now);
-        if self.out.is_some() && self.online {
+        if self.out.is_some() && self.online && !self.outdated {
             self.send_searches(now);
             for i in 0..self.jobs.len() {
                 self.advance(i, now);
@@ -504,14 +551,19 @@ impl Desk {
     }
 
     fn keep_link(&mut self, now: Instant) {
+        // Fetching ahead may open Nicotine+ once, but not keep reopening it.
+        let asked = self.digging(now) || self.jobs.iter().any(|j| !j.quiet && !matches!(j.state, State::Done | State::Failed));
+        let may_open = asked || !self.opened_quietly || self.link == Link::Restart;
         let link = match (&self.out, self.online) {
+            (Some(_), _) if self.outdated => Link::Restart,
             (Some(_), true) => Link::Online,
             (Some(_), false) => Link::Offline,
-            _ if !self.working() => Link::Idle,
+            _ if !self.working() || !may_open => Link::Idle,
             _ if self.launched.is_some_and(|l| now - l < Duration::from_secs(30)) => Link::Starting,
             _ if self.checked.is_some_and(|c| now - c < Duration::from_secs(2)) => self.link,
             _ => {
                 self.checked = Some(now);
+                self.opened_quietly = true;
                 self.nicotine.bring_up().inspect(|l| {
                     if *l == Link::Starting {
                         self.launched = Some(now);
@@ -542,7 +594,13 @@ impl Desk {
             return;
         }
         // What the listener is looking at comes before album leftovers.
-        let next = self.line.iter().position(|l| Some(*l) == self.dig).or((!self.line.is_empty()).then_some(0));
+        // Fetching ahead comes last, slowly, and never uses up the allowance.
+        let asked = |id: &u64| self.jobs.iter().any(|j| !j.quiet && j.pools.contains(id));
+        let spare = self.sent.len() + RESERVED < SEARCHES
+            && self.sent.back().is_none_or(|t| now - *t > Duration::from_secs(5));
+        let next = (self.line.iter().position(|l| Some(*l) == self.dig))
+            .or_else(|| self.line.iter().position(asked))
+            .or((spare && !self.line.is_empty()).then_some(0));
         if let Some(id) = next.and_then(|i| self.line.remove(i))
             && let Some(p) = self.pools.get_mut(&id)
         {
@@ -554,6 +612,11 @@ impl Desk {
     }
 
     fn advance(&mut self, i: usize, now: Instant) {
+        let j = &self.jobs[i];
+        if j.quiet && j.state == State::Waiting && now - j.since > PATIENCE {
+            self.drop_current(i);
+            return self.fail(i, "Everyone who has it is busy");
+        }
         match self.jobs[i].state {
             State::Searching => self.choose(i, now),
             State::Waiting | State::Downloading if now - self.jobs[i].moved > STALL => {
@@ -585,6 +648,10 @@ impl Desk {
         let homes = self.album_homes(job.batch);
         for (s, f) in &mut copies {
             *s += homes.get(&(f.user.as_str(), f.folder())).copied().unwrap_or(0.0);
+            // Songs nobody asked for yet should not be enormous.
+            if job.stash && f.size > 60_000_000 {
+                *s -= 20.0;
+            }
         }
         copies.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -661,7 +728,12 @@ impl Desk {
         (j.state, j.note, j.label) = (State::Waiting, String::new(), f.label());
         (j.done, j.size, j.speed, j.moved) = (0, f.size, 0, Instant::now());
         j.current = Some(f.clone());
-        self.say(json!({ "op": "download", "user": f.user, "path": f.path, "size": f.size, "attrs": f.attrs }));
+        let mut order = json!({ "op": "download", "user": f.user, "path": f.path, "size": f.size, "attrs": f.attrs });
+        if j.stash {
+            order["folder"] = json!(self.nicotine.incoming());
+            order["quiet"] = json!(true);
+        }
+        self.say(order);
     }
 
     fn fail(&mut self, i: usize, why: &str) {
@@ -699,7 +771,7 @@ impl Desk {
 /// Ways to ask for a song, most exact first. Every word sent has to appear in a
 /// file's path, so each try drops something that might not.
 fn queries(want: &Want) -> VecDeque<String> {
-    let title = without_guests(&want.title);
+    let title = plain_title(&want.title);
     let artist = &want.artist;
     // "Song (Deluxe Mix) - Remastered" is often just "Song".
     let short = title.split(['(', '[']).next().unwrap_or(&title).split(" - ").next().unwrap_or(&title).trim();
@@ -723,6 +795,12 @@ struct Nicotine {
     flatpak: bool,
 }
 
+/// Where songs fetched ahead of time wait. Inside Nicotine+'s own folder, the
+/// one place a sandboxed Nicotine+ is always allowed to write.
+pub fn stash(home: &Path) -> PathBuf {
+    Nicotine::new(home).data.join("encore-stash")
+}
+
 /// Where Nicotine+ puts finished downloads.
 pub fn downloads(home: &Path) -> PathBuf {
     let nicotine = Nicotine::new(home);
@@ -741,6 +819,10 @@ impl Nicotine {
         // Installed as an ordinary package.
         let dir = |var: &str, usual: &str| std::env::var_os(var).map_or_else(|| home.join(usual), PathBuf::from).join("nicotine");
         Self { data: dir("XDG_DATA_HOME", ".local/share"), config: dir("XDG_CONFIG_HOME", ".config").join("config"), flatpak: false }
+    }
+
+    fn incoming(&self) -> PathBuf {
+        self.data.join("encore-stash/incoming")
     }
 
     /// Make sure Nicotine+ runs with our plugin. Never touches a running one.
@@ -875,7 +957,7 @@ mod tests {
             let tell = move |n| if let News::Jobs(j) = n { *seen.lock().unwrap() = j };
             let mut desk = Desk::new(nicotine, Box::new(tell));
             desk.handle(Msg::Up(ours));
-            desk.heard(&json!({"ev": "status", "online": true}));
+            desk.heard(&json!({"ev": "status", "online": true, "version": PLUGIN_VERSION}));
             Self { desk, plugin: BufReader::new(theirs), jobs, start: Instant::now() }
         }
         /// Run to `secs` and return what the plugin was told.
@@ -899,7 +981,38 @@ mod tests {
         }
     }
     fn order(title: &str, secs: u32) -> Order {
-        Order { key: title.into(), want: Want { title: title.into(), artist: "2hollis".into(), album: "star".into(), secs }, art: String::new() }
+        Order { key: title.into(), want: Want { title: title.into(), artist: "2hollis".into(), album: "star".into(), secs }, ..Default::default() }
+    }
+
+    #[test]
+    fn fetching_ahead_gives_way() {
+        let mut b = Bench::new();
+        for i in 0..40 {
+            b.desk.asked(Ask::Get { songs: vec![Order { quiet: true, stash: true, ..order(&format!("later number {i}"), 100) }] });
+        }
+        let mut sent = 0;
+        for t in 0..400 {
+            sent += b.at(t as f64 / 2.0).iter().filter(|v| v["op"] == "search").count();
+        }
+        assert!(sent <= SEARCHES - RESERVED, "{sent}");
+        // The listener's own song goes out at once, past all of those.
+        b.desk.asked(Ask::Get { songs: vec![order("flash", 163)] });
+        assert_eq!(b.at(200.5)[0]["text"], "2hollis flash");
+    }
+
+    #[test]
+    fn a_known_source_needs_no_search() {
+        let mut b = Bench::new();
+        let file = File { user: "ann".into(), path: "a\\flash.mp3".into(), size: 5_000_000, ..Default::default() };
+        b.desk.asked(Ask::Get { songs: vec![Order { stash: true, source: Some(file), ..order("flash", 163) }] });
+        let d = b.at(0.0);
+        assert_eq!((d.len(), d[0]["op"].as_str(), d[0]["user"].as_str()), (1, Some("download"), Some("ann")));
+        assert!(d[0]["folder"].as_str().unwrap().ends_with("encore-stash/incoming"));
+        // Gone? Then search as usual.
+        b.desk.heard(&json!({"ev": "transfer", "user": "ann", "path": "a\\flash.mp3", "status": "User logged off", "done": 0, "size": 1}));
+        b.at(0.5);
+        let s: Vec<_> = (1..4).flat_map(|t| b.at(t as f64)).filter(|v| v["op"] == "search").collect();
+        assert_eq!(s[0]["text"], "2hollis flash");
     }
 
     #[test]

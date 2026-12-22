@@ -42,6 +42,7 @@ night.addEventListener("change", applyTheme);
 // ---- Data ----------------------------------------------------------------
 
 let tracks = new Map(), albums = new Map(), artists = new Map(), folder = "";
+let shelf = [];          // songs in the library; tracks also has the ones Encore fetched ahead
 let mine = { favorites: [], playlists: [] }, plays = {};
 let snap = { playing: false, queue: [], index: 0, position: 0, duration: 0, volume: .8, repeat: "off" };
 let route = { view: "home" }, trail = [];
@@ -56,11 +57,12 @@ const alive = ids => ids.map(T).filter(Boolean);
 const playlist = id => mine.playlists.find(p => p.id === id);
 
 async function loadLibrary() {
-  const shelf = await invoke("library");
-  folder = shelf.folder;
-  tracks = new Map(shelf.tracks.map(t => [t.id, t]));
+  const all = await invoke("library");
+  folder = all.folder;
+  tracks = new Map(all.tracks.map(t => [t.id, t]));
+  shelf = all.tracks.filter(t => !t.stash);
   albums = new Map(); artists = new Map();
-  for (const t of shelf.tracks) {
+  for (const t of shelf) {
     let a = albums.get(t.album_id);
     if (!a) albums.set(t.album_id, a = { id: t.album_id, name: t.album || t.title, single: !t.album, artist: t.album_artist, tracks: [], added: 0 });
     a.tracks.push(t);
@@ -80,13 +82,17 @@ async function loadLibrary() {
     x.art = x.albums.find(a => a.art)?.art ?? "";
   }
   owned = new Map();
-  for (const t of shelf.tracks) for (const by of [t.artist, t.album_artist, t.artist.split(/,|&| feat\.? | ft\.? /i)[0]]) owned.set(songKey(t.title, by), t.id);
+  for (const t of [...all.tracks].sort((a, b) => b.stash - a.stash)) for (const by of [t.artist, t.album_artist, t.artist.split(/,|&| feat\.? | ft\.? /i)[0]]) owned.set(songKey(t.title, by), t.id);
 }
 
 // ---- Online --------------------------------------------------------------
 // The catalogue knows what songs exist; Soulseek, through Nicotine+, has the files.
 
 let owned = new Map();                    // song key -> library id
+let discover = { mix: [], earlier: [], picks: [], because: [], releases: [], artists: [], past: [], vibe: { songs: [] }, ready: {}, people: {}, coming: [], settings: {}, taste: [], note: "", bytes: 0, getting: 0 };
+let vibeText = "";
+let person = { id: null, data: null, error: "" };  // the online artist page
+const webAlbums = new Map();
 let web = { q: "", songs: [], albums: [], busy: false, error: "" };
 let webAlbum = { id: null, album: null, songs: null, error: "" };
 let found = { text: "", busy: false, files: 0, people: 0, groups: [] };
@@ -98,9 +104,12 @@ const playSoon = new Set();               // keys to play the moment they arrive
 // These two must agree with fold() and without_guests() in matching.rs.
 const squash = s => s.normalize("NFKD").toLowerCase().replace(/\$/g, "s").replace(/&/g, "and").replace(/[^\p{L}\p{N}]/gu, "");
 const songKey = (title, by) => `${squash(title.replace(/[([](feat|ft|with )[^)\]]*[)\]]/gi, " ").replace(/ (feat|ft)\.? .*$/i, ""))}|${squash(by)}`;
+// Songs on their way only to be played are not something to list as a download.
+const asked = () => jobs.filter(j => !j.stash || j.keep);
 const jobFor = key => jobs.find(j => j.key === key);
-const have = key => [landed.get(key), owned.get(key)].find(id => id && tracks.has(id));
+const have = key => [landed.get(key), owned.get(key), discover.ready[key]].find(id => id && tracks.has(id));
 const webArt = url => /^https:\/\/cdn-images\.dzcdn\.net\/[\w\/.-]+$/.test(url ?? "") ? `background-image:url(${url})` : "";
+const dj = wish => invoke("dj", { wish });
 const soulseek = ask => invoke("soulseek", { ask });
 
 let looking = 0;
@@ -117,11 +126,12 @@ function lookUp() {
     if (q !== query) return;
     web = { q, busy: false, ...next };
     for (const s of web.songs) offers.set(s.key, s);
+    for (const a of web.albums) webAlbums.set(a.id, a);
     if (route.view === "search") render(true);
   }, 260);
 }
 async function openWebAlbum(id) {
-  const album = web.albums.find(a => a.id === id);
+  const album = webAlbums.get(id);
   if (!album || webAlbum.id === id && !webAlbum.error) return;
   webAlbum = { id, album, songs: null, error: "" };
   try { const songs = await invoke("catalog_album", { album }); if (webAlbum.id !== id) return; webAlbum.songs = songs; for (const s of songs) offers.set(s.key, s); }
@@ -134,6 +144,7 @@ function dig() { if (query.length < 2) return; dug = query; found = { text: quer
 function get(keys, then = false) {
   const mine = keys.find(have);
   if (then && mine && keys.length === 1) return play([have(mine)], 0);
+  for (const k of keys) { const t = T(have(k)); if (t?.stash) { dj({ do: "keep", id: t.id }); if (keys.length === 1) return toast(`“${t.title}” is now in your library`); } }
   const active = k => ["searching", "waiting", "downloading"].includes(jobFor(k)?.state);
   if (then) playSoon.add(keys[0]);
   const fresh = keys.filter(k => !have(k) && !active(k) && offers.has(k));
@@ -146,7 +157,7 @@ function get(keys, then = false) {
 }
 
 async function onJobs(next) {
-  jobs = next;
+  jobs = next.filter(j => !j.quiet);
   for (const j of jobs) if (j.file && !landed.has(j.key)) landed.set(j.key, await invoke("track_at", { file: j.file }));
   for (const j of jobs) if (j.state === "failed" && playSoon.delete(j.key)) toast(`Couldn’t get “${j.title}”`);
   playArrivals(); paintJobs();
@@ -154,14 +165,30 @@ async function onJobs(next) {
 function playArrivals() {
   for (const key of playSoon) { const id = have(key); if (id) { playSoon.delete(key); play([id], 0); } }
 }
+/// Everything the DJ suggests, by list, so playing one song carries on with the rest.
+const groups = {
+  mix: () => discover.mix, picks: () => discover.picks, vibe: () => discover.vibe.songs, past: () => discover.past, top: () => person.data?.top ?? [],
+  album: () => (webAlbum.songs ?? []).map(s => ({ ...s, album: webAlbum.album.title, art: webAlbum.album.art })),
+};
+const group = name => { const [kind, n] = name.split(":"); return kind === "because" ? discover.because[n]?.songs ?? [] : kind === "earlier" ? discover.earlier[n] ?? [] : groups[kind](); };
+const suggest = (name, start) => { const songs = group(name).map(({ last, heard, extra, ...p }) => ({ why: "", ...p })); if (songs.length) dj({ do: "play", songs, start }); };
+const DJ_VIEWS = ["home", "discover", "mix", "past", "settings"];
+const looks = d => JSON.stringify([d.mix, d.picks, d.because, d.releases, d.artists, d.past, d.vibe, d.note, d.settings, route.view === "settings" && [d.bytes, d.getting]]);
+function onDiscover(next) {
+  const same = looks(next) === looks(discover);
+  discover = next;
+  for (const p of [next.mix, next.picks, next.past, next.vibe.songs, ...next.earlier, ...next.because.map(b => b.songs), ...next.releases.map(r => r.songs)].flat()) if (!offers.has(p.key)) offers.set(p.key, p);
+  for (const r of next.releases) webAlbums.set(r.album.id, r.album);
+  if (!same && DJ_VIEWS.includes(route.view)) render(true); else paintJobs();
+}
 /// Progress changes several times a second, so only the parts showing it are redrawn.
 function paintJobs() {
   for (const el of $$("[data-slot]", page)) { const h = put(slot(el.dataset.slot)); if (el.drawn !== h) { el.drawn = h; el.innerHTML = h; } }
   paintBadge();
   if (route.view === "downloads") {
-    const ids = jobs.map(j => j.id).join();
+    const ids = asked().map(j => j.id).join();
     if ($(".jobs", page)?.dataset.ids !== ids) return render(true);
-    for (const j of jobs) { const el = $(`[data-job="${j.id}"]`, page), h = put(jobBody(j)); if (el && el.drawn !== h) { el.drawn = h; el.innerHTML = h; } }
+    for (const j of asked()) { const el = $(`[data-job="${j.id}"]`, page), h = put(jobBody(j)); if (el && el.drawn !== h) { el.drawn = h; el.innerHTML = h; } }
   }
 }
 
@@ -216,18 +243,27 @@ function drawLong(fresh) {
 }
 /// The button at the end of an online song: get it, watch it arrive, play it.
 function slot(key) {
-  const j = jobFor(key);
-  if (have(key)) return html`<button class="get ready" data-act="web-play" title="Play">${icon("play")}</button>`;
-  if (!j) return html`<button class="get" data-act="web-get" title="Get this song">${icon("get")}</button>`;
+  const j = jobFor(key), mineNow = T(have(key));
+  if (mineNow?.stash) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("plus")}</button>`;
+  if (mineNow) return html`<button class="get ready" data-act="web-play" title="In your library. Play">${icon("play")}</button>`;
+  if (!j && discover.coming.includes(key)) return html`<span>Up next</span><button class="ring wait" title="On its way">${icon("get")}</button>`;
+  if (!j) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("get")}</button>`;
   if (j.state === "failed") return html`<span title="${j.note}">Not found</span><button class="get" data-act="web-get" title="${j.note}. Try again">${icon("again")}</button>`;
   if (j.state === "done") return html`<span>Finishing</span>`;
   const part = j.size ? j.done / j.size : 0;
   return html`<span>${j.state === "searching" ? "Finding" : j.state === "waiting" ? j.note || "Asking" : `${Math.floor(part * 100)}%`}</span><button class="ring ${j.state === "downloading" ? "" : "wait"}" style="--part:${part * 100}%" data-act="web-stop" title="Stop">${icon("x")}</button>`;
 }
-const webRow = (s, n) => html`<div class="web" data-key="${s.key}" data-menu="web">
-  ${n ? html`<span class="num sub">${n}</span>` : html`<div class="thumb" style="${webArt(s.art)}">${!webArt(s.art) && icon("song")}<button data-act="web-play" aria-label="Get and play ${s.title}">${icon("play")}</button></div>`}
-  <div class="name"><div><b class="cut">${s.title}</b>${explicit(s)}</div><span class="sub cut">${s.artist || "Unknown artist"}</span></div>
+/// `from` and `i` say which suggested list the song is in, if any.
+const webRow = (s, n, from, i) => html`<div class="web ${snap.id && have(s.key) === snap.id ? "on" : ""}" data-key="${s.key}" data-menu="web" ${from ? html`data-from="${from}" data-i="${i}"` : ""}>
+  ${n ? html`<div class="num sub"><span>${n}</span><button data-act="web-play" aria-label="Play ${s.title}">${icon("play")}</button></div>` : html`<div class="thumb" style="${thumb(s)}">${!thumb(s) && icon("song")}<button data-act="web-play" aria-label="Play ${s.title}">${icon("play")}</button></div>`}
+  <div class="name"><div><b class="cut">${s.title}</b>${explicit(s)}</div>${s.artist_id ? html`<a class="sub cut" data-go="webartist" data-arg="${s.artist_id}">${s.artist}</a>` : html`<span class="sub cut">${s.artist || "Unknown artist"}</span>`}</div>
   <span class="sub cut">${s.extra ?? s.album}</span><div class="slot sub" data-slot="${s.key}">${slot(s.key)}</div><span class="time sub">${s.secs ? clock(s.secs) : ""}</span></div>`;
+const thumb = s => webArt(s.art) || artUrl(T(have(s.key)));
+const pickRows = (from, songs = group(from), numbered) => html`<div class="webs ${numbered ? "numbered" : ""}">${songs.map((p, i) => webRow({ ...p, extra: numbered ? "" : p.why }, numbered && i + 1, from, i))}</div>`;
+const songCard = (p, i, from) => html`<div class="card" data-key="${p.key}" data-menu="web" data-from="${from}" data-i="${i}"><div class="art" data-act="web-play" style="${thumb(p)}">${!thumb(p) && icon("song")}
+  <button class="play" aria-label="Play ${p.title}">${icon("play")}</button></div><b class="cut">${p.title}</b>${p.artist_id ? html`<a class="cut" data-go="webartist" data-arg="${p.artist_id}">${p.artist}</a>` : html`<span class="cut">${p.artist}</span>`}</div>`;
+const personCard = (a, why) => html`<div class="card artist" data-go="webartist" data-arg="${a.id}"><div class="art round" style="${webArt(a.art)}">${!webArt(a.art) && icon("artist")}</div><b class="cut">${a.name}</b>${why && html`<span class="cut" title="${why}">${why.replace("Because you play ", "Near ")}</span>`}</div>`;
+const mosaic = songs => { const arts = [...new Set(songs.map(s => webArt(s.art)).filter(Boolean))].slice(0, 4); return html`<div class="mosaic ${arts.length < 4 ? "one" : ""}">${arts.length ? (arts.length < 4 ? arts.slice(0, 1) : arts).map(a => html`<i style="${a}"></i>`) : icon("spark")}</div>`; };
 const webCard = a => html`<div class="card" data-go="webalbum" data-arg="${a.id}"><div class="art" style="${webArt(a.art)}">${!webArt(a.art) && icon("album")}</div><b class="cut">${a.title}</b><span class="cut">${a.artist}</span></div>`;
 
 const LINK_NEWS = {
@@ -260,24 +296,70 @@ const SORTS = { title: t => t.title, artist: t => t.album_artist, album: t => t.
 
 const pages = {
   home() {
-    if (!tracks.size) return empty("song", "No music yet", `Songs you download to ${folder} show up here on their own.`);
+    if (!shelf.length) return empty("song", "No music yet", `Songs you download to ${folder} show up here on their own.`);
     const recent = Object.entries(plays).filter(([id]) => T(id)).sort((a, b) => b[1].last - a[1].last);
     const seen = new Set(), heard = [];
-    for (const [id] of recent) { const a = T(id).album_id; if (!seen.has(a)) { seen.add(a); heard.push(albums.get(a)); } }
+    for (const [id] of recent) { const a = T(id).album_id; if (!seen.has(a) && albums.has(a)) { seen.add(a); heard.push(albums.get(a)); } }
     const top = [...recent].sort((a, b) => b[1].count - a[1].count).slice(0, 10).map(([id]) => T(id));
     const added = [...albums.values()].sort((a, b) => b.added - a.added).slice(0, 20);
     return html`<h1>Home</h1>
       ${heard.length > 0 && html`<h2>Recently Played</h2><div class="shelf">${heard.slice(0, 20).map(albumCard)}</div>`}
+      ${discover.picks.length > 0 && html`<h2><button data-go="discover">Picked for You${icon("go")}</button></h2><div class="shelf">${discover.picks.map((p, i) => songCard(p, i, "picks"))}</div>`}
       <h2>Recently Added</h2><div class="shelf">${added.map(albumCard)}</div>
       ${artists.size > 1 && html`<h2>Artists</h2><div class="shelf">${[...artists.values()].sort((a, b) => b.tracks.length - a.tracks.length).slice(0, 20).map(artistCard)}</div>`}
       ${top.length > 3 && html`<h2>Most Played</h2>${rows(top, true)}`}`;
+  },
+  discover() {
+    const d = discover, v = d.vibe;
+    const next = d.picks.length > 0;
+    return html`<h1>Discover</h1>${linkNews()}
+      <form class="ask-vibe" data-form="vibe"><svg><use href="#i-spark"/></svg><input id="vibe" value="${vibeText}" placeholder="Describe what you want to hear" maxlength="200" spellcheck="false" autocomplete="off"><button class="pill">Make a Mix</button></form>
+      <div class="chips">${VIBES.map(t => html`<button data-act="vibe" data-text="${t}">${t}</button>`)}</div>
+      ${v.busy ? html`<p class="sub">Putting together “${v.text}”…</p>` : v.error ? html`<p class="sub">${v.error}</p>` : v.songs.length > 0 && html`
+        <div class="top"><h2>${v.name}</h2><div class="actions"><button class="pill soft" data-act="play-group" data-from="vibe">${icon("play")}Play</button><button class="all" data-act="vibe-close">Close</button></div></div>${pickRows("vibe")}`}
+      <div class="tiles">
+        <button class="tile" data-act="station">${mosaic(d.picks)}<span><b>Play Something</b><span class="sub">${d.taste.length > 1 ? `Endless music starting from ${d.taste.slice(0, 3).join(", ").replace(/, ([^,]*)$/, " and $1")}` : "Endless music from what you like"}</span></span></button>
+        ${d.mix.length > 0 && html`<button class="tile" data-go="mix">${mosaic(d.mix)}<span><b>Your Weekly Mix</b><span class="sub">${plural(d.mix.length, "song")} you haven’t heard. A new one every Monday.</span></span></button>`}
+      </div>
+      ${d.note && html`<p class="sub">${d.note}</p>`}
+      ${next && html`<div class="top"><h2>Picked for You</h2><button class="all" data-act="play-group" data-from="picks">Play all</button></div>${pickRows("picks")}`}
+      ${d.releases.length > 0 && html`<h2>New Releases</h2><div class="shelf">${d.releases.map(r => webCard(r.album))}</div>`}
+      ${d.because.map((b, n) => html`<h2>Because You Play ${b.name}</h2><div class="shelf">${b.songs.map((p, i) => songCard(p, i, `because:${n}`))}</div>`)}
+      ${d.artists.length > 0 && html`<h2>Artists to Explore</h2><div class="shelf">${d.artists.map(a => personCard(a.artist, a.why))}</div>`}`;
+  },
+  mix() {
+    const d = discover;
+    if (!d.mix.length) return html`${back}${empty("spark", "No mix yet", d.note)}`;
+    return html`${back}<div class="hero">${mosaic(d.mix)}<div class="info"><h1>Your Weekly Mix</h1><div class="meta">${plural(d.mix.length, "song")} · New every Monday</div>
+      <div class="actions"><button class="pill" data-act="play-group" data-from="mix">${icon("play")}Play</button></div></div></div>
+      ${pickRows("mix")}
+      ${d.earlier.map((songs, n) => html`<h2>${n ? `${n + 1} Mixes Ago` : "The Mix Before"}</h2>${pickRows(`earlier:${n}`, songs)}`)}`;
+  },
+  past() {
+    const songs = discover.past;
+    if (!songs.length) return html`<h1>Played Before</h1>${empty("again", "Nothing here yet", "Suggested songs you’ve heard are listed here, so you can always play them again.")}`;
+    return html`<h1>Played Before</h1><p class="sub lead">Suggested songs you’ve heard. Encore deletes their files after a few days and gets them again when you press play. Add the ones you love to your library to keep them.</p>
+      <div class="webs">${songs.map((p, i) => webRow({ ...p, extra: ago(p.last) }, 0, "past", i))}</div>`;
+  },
+  webartist(id) {
+    openPerson(id);
+    if (person.error) return html`${back}${empty("artist", "Can’t show this artist", person.error)}`;
+    const x = person.data;
+    if (!x) return html`${back}<p class="sub">Loading…</p>`;
+    const here = artists.get(plain(x.artist.name)), full = x.albums.filter(a => a.kind !== "single"), singles = x.albums.filter(a => a.kind === "single");
+    return html`${back}${linkNews()}<div class="hero"><div class="art round" style="${webArt(x.artist.art)}">${!webArt(x.artist.art) && icon("artist")}</div><div class="info"><h1>${x.artist.name}</h1>
+      <div class="actions">${x.top.length > 0 && html`<button class="pill" data-act="play-group" data-from="top">${icon("play")}Play</button>`}${here && html`<button class="pill soft" data-go="artist" data-arg="${here.id}">In Your Library</button>`}</div></div></div>
+      ${x.top.length > 0 && html`<h2>Top Songs</h2>${pickRows("top", x.top.slice(0, person.all ? 25 : 8).map(s => ({ ...s, why: s.album })))}${!person.all && x.top.length > 8 && html`<button class="all" data-act="person-all">Show more</button>`}`}
+      ${full.length > 0 && html`<h2>Albums</h2><div class="shelf">${full.map(webCard)}</div>`}
+      ${singles.length > 0 && html`<h2>Singles</h2><div class="shelf">${singles.slice(0, 40).map(webCard)}</div>`}
+      ${x.related.length > 0 && html`<h2>Similar Artists</h2><div class="shelf">${x.related.map(a => personCard(a))}</div>`}`;
   },
   recent: () => html`<h1>Recently Added</h1><div class="grid">${[...albums.values()].sort((a, b) => b.added - a.added).map(albumCard)}</div>`,
   albums: () => html`<h1>Albums</h1><div class="grid">${[...albums.values()].sort(byName(a => a.name)).map(albumCard)}</div>`,
   artists: () => html`<h1>Artists</h1><div class="grid">${[...artists.values()].sort(byName(a => a.name)).map(artistCard)}</div>`,
   songs() {
     const key = SORTS[sort.by];
-    const ts = [...tracks.values()].sort((a, b) => (typeof key(a) === "number" ? key(a) - key(b) : byName(key)(a, b)) * (sort.down ? -1 : 1) || a.disc - b.disc || a.track - b.track);
+    const ts = [...shelf].sort((a, b) => (typeof key(a) === "number" ? key(a) - key(b) : byName(key)(a, b)) * (sort.down ? -1 : 1) || a.disc - b.disc || a.track - b.track);
     const col = (by, label) => html`<button data-act="sort" data-by="${by}" class="${sort.by === by ? "on" : ""}">${label}${sort.by === by && (sort.down ? " ↓" : " ↑")}</button>`;
     return html`<h1>Songs</h1><div class="actions" style="margin:0 0 20px">${playButtons}</div>
       <div class="head"><span></span>${col("title", "Title")}${col("artist", "Artist")}${col("album", "Album")}<span></span>${col("duration", "Time")}</div>${rows(ts, true)}
@@ -308,7 +390,7 @@ const pages = {
     const songs = top.length ? rows(top, true) : null;
     list = x.tracks.map(t => t.id);
     const guests = [...albums.values()].filter(a => plain(a.artist) !== id && a.tracks.some(t => plain(t.artist).includes(id)));
-    return html`${back}<div class="hero"><div class="art round" style="${artUrl(x, "l")}">${cover(x, "artist")}</div><div class="info"><h1>${x.name}</h1><div class="meta">${plural(x.albums.length, "album")} · ${plural(x.tracks.length, "song")}</div><div class="actions">${playButtons}</div></div></div>
+    return html`${back}<div class="hero"><div class="art round" style="${artUrl(x, "l")}">${cover(x, "artist")}</div><div class="info"><h1>${x.name}</h1><div class="meta">${plural(x.albums.length, "album")} · ${plural(x.tracks.length, "song")}</div><div class="actions">${playButtons}<button class="pill soft" data-go="webartist" data-arg="name:${x.name}">Find More</button></div></div></div>
       ${songs && html`<h2>Top Songs</h2><div data-list="${JSON.stringify(top.map(t => t.id))}">${songs}</div>`}
       <h2>Albums</h2><div class="grid">${x.albums.map(albumCard)}</div>
       ${guests.length > 0 && html`<h2>Appears On</h2><div class="grid">${guests.map(albumCard)}</div>`}`;
@@ -327,7 +409,7 @@ const pages = {
     const as = [...artists.values()].filter(x => has(x.name));
     const al = [...albums.values()].filter(a => has(`${a.name} ${a.artist}`));
     // Title matches first, then songs found through their artist or album.
-    let ts = [...tracks.values()].filter(t => has(`${t.title} ${t.artist} ${t.album}`)).sort((a, b) => has(b.title) - has(a.title) || order(a.title, b.title)).slice(0, 200);
+    let ts = shelf.filter(t => has(`${t.title} ${t.artist} ${t.album}`)).sort((a, b) => has(b.title) - has(a.title) || order(a.title, b.title)).slice(0, 200);
     const hits = ts.length, any = hits + al.length + as.length > 0;
     if (!showAll) ts = ts.slice(0, 5);
     const others = dug === query && found.text === query;
@@ -350,37 +432,69 @@ const pages = {
     openWebAlbum(+id);
     const { album: a, songs, error } = webAlbum;
     if (!a || a.id !== +id) return html`${back}${empty("album", "Album not found", "")}`;
-    const missing = (songs ?? []).filter(s => !have(s.key));
-    return html`${back}${linkNews()}<div class="hero"><div class="art" style="${webArt(a.art)}"></div><div class="info"><h1>${a.title}</h1><div class="by">${a.artist}</div><div class="meta">${plural(a.count, "song")}</div>
-      <div class="actions">${songs && (missing.length ? html`<button class="pill" data-act="get-album">${icon("get")}${missing.length < songs.length ? `Get ${missing.length} Missing` : "Get Album"}</button>` : html`<span class="sub">You have every song.</span>`)}</div></div></div>
-      ${error ? html`<p class="sub">${error}</p>` : songs ? html`<div class="webs numbered">${songs.map((s, i) => webRow({ ...s, extra: "" }, i + 1))}</div>` : html`<p class="sub">Loading songs…</p>`}`;
+    const missing = (songs ?? []).filter(s => !T(have(s.key)) || T(have(s.key)).stash);
+    const year = a.date?.slice(0, 4);
+    return html`${back}${linkNews()}<div class="hero"><div class="art" style="${webArt(a.art)}"></div><div class="info"><h1>${a.title}</h1><button class="by" data-go="webartist" data-arg="${songs?.[0]?.artist_id && squash(songs[0].artist) === squash(a.artist) ? songs[0].artist_id : `name:${a.artist}`}">${a.artist}</button><div class="meta">${[plural(songs?.length || a.count, "song"), year].filter(Boolean).join(" · ")}</div>
+      <div class="actions">${songs && html`<button class="pill" data-act="play-group" data-from="album">${icon("play")}Play</button>`}${songs && (missing.length ? html`<button class="pill soft" data-act="get-album">${icon("get")}${missing.length < songs.length ? `Add ${missing.length} Missing` : "Add to Library"}</button>` : html`<span class="sub">You have every song.</span>`)}</div></div></div>
+      ${error ? html`<p class="sub">${error}</p>` : songs ? pickRows("album", songs, true) : html`<p class="sub">Loading songs…</p>`}`;
   },
   downloads() {
+    const jobs = asked();
     if (!jobs.length) return html`${linkNews()}${empty("get", "No downloads yet", "Search for any song and press the arrow beside it.")}`;
     const over = jobs.some(j => ["done", "failed"].includes(j.state));
     return html`<div class="top"><h1>Downloads</h1>${over && html`<button class="all" data-act="jobs-clear">Clear finished</button>`}</div>${linkNews()}
       <div class="jobs" data-ids="${jobs.map(j => j.id).join()}">${jobs.map(j => html`<div class="job" data-key="${j.key}" data-job="${j.id}">${jobBody(j)}</div>`)}</div>`;
   },
-  themes() {
-    return html`<h1>Theme</h1><div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map(([id, name]) => html`<button class="theme" role="radio" aria-checked="${theme === id ? "true" : "false"}" data-act="theme" data-id="${id}">
+  settings() {
+    const d = discover, s = d.settings;
+    const toggle = (name, title, text, off) => html`<label class="setting ${off ? "off" : ""}"><span><b>${title}</b><span class="sub">${text}</span></span><input type="checkbox" class="switch" data-setting="${name}" ${s[name] ? "checked" : ""} ${off ? "disabled" : ""}></label>`;
+    return html`<h1>Settings</h1><div class="settings">
+      ${toggle("endless", "Endless Play", "When your queue runs out, keep going with songs that fit.")}
+      ${toggle("ahead", "Fetch Music Ahead", "Get suggested songs in the background, so they start right away. Songs you don’t keep are deleted after a few days.")}
+      <div class="setting"><span><b>Space for Fetched Songs</b><span class="sub">${d.bytes ? `${(d.bytes / 1e9).toFixed(2)} GB used.` : "Nothing stored."} ${d.getting ? `Getting ${d.getting} now.` : ""} ${d.note}</span></span><span class="choices">${[1, 2, 5, 10].map(n => html`<button data-act="room" data-n="${n}" aria-pressed="${s.room === n ? "true" : "false"}">${n} GB</button>`)}<button data-act="stash-clear" ${d.bytes ? "" : "disabled"}>Delete All</button></span></div>
+      ${toggle("claude", "Understand Moods with Claude", d.has_claude ? "Uses Claude Code on this computer for better mixes on Discover. Only the words you type are sent, never what you listen to. Counts toward your Claude usage." : "Needs Claude Code installed on this computer.", !d.has_claude)}
+      </div><p class="sub lead">Your listening history stays on this computer. To find suggestions, Encore looks up artist names in Deezer’s public catalogue and listens to its short previews.</p>
+      <h2>Theme</h2><div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map(([id, name]) => html`<button class="theme" role="radio" aria-checked="${theme === id ? "true" : "false"}" data-act="theme" data-id="${id}">
       <span class="mini" data-theme="${id === "auto" ? (night.matches ? "dark" : "light") : id}"><i></i><span><b></b><u></u><u></u><em></em></span></span>${name}</button>`)}</div>`;
   },
 };
 
+const VIBES = ["Late night drive", "Gym hype", "Rainy day", "Cloud rap", "Focus", "House party", "Heartbreak", "Summer"];
+const ago = at => { const d = Math.floor((Date.now() / 1000 - at) / 86400); return d < 1 ? "Today" : d < 2 ? "Yesterday" : d < 14 ? `${d} days ago` : `${Math.round(d / 7)} weeks ago`; };
+async function openPerson(id) {
+  if (person.id === id) return;
+  person = { id, data: null, error: "" };
+  let data = null, error = "";
+  try { data = await invoke("catalog_artist", id.startsWith("name:") ? { name: id.slice(5) } : { id: +id }); }
+  catch (e) { console.warn("catalogue:", e); error = "The song catalogue has nothing on them, or can’t be reached right now."; }
+  if (person.id !== id) return;
+  person = { id, data, error };
+  for (const s of data?.top ?? []) if (!offers.has(s.key)) offers.set(s.key, s);
+  for (const a of data?.albums ?? []) webAlbums.set(a.id, a);
+  if (route.view === "webartist" && route.arg === id) render(true);
+}
+function makeVibe(text) { vibeText = text; if (!text.trim()) return; discover.vibe = { text, busy: true, songs: [] }; render(true); dj({ do: "vibe", text }); }
+
 const page = $("#page");
 function render(keep = false) {
   const top = keep ? page.scrollTop : 0;
+  // Typing and sideways scrolling survive a redraw.
+  const typing = keep && document.activeElement?.id === "vibe" ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+  const slid = keep ? $$(".shelf", page).map(x => x.scrollLeft) : [];
   const chosen = keep ? new Set([...picked].map(i => list[i])) : new Set();
   list = [];
   show(page, pages[route.view](route.arg));
   picked = new Set(list.flatMap((id, i) => chosen.has(id) ? [i] : []));
   page.scrollTop = top;
+  $$(".shelf", page).forEach((x, n) => { if (slid[n]) x.scrollLeft = slid[n]; });
+  if (typing) { $("#vibe")?.focus(); $("#vibe")?.setSelectionRange(...typing); }
   drawLong(true);
   markPicked();
   renderLinks();
 }
 function go(view, arg, remember = true) {
   if (view === route.view && arg === route.arg) return render(true);
+  if (person.error) person = { id: null, data: null, error: "" }; // try again on the next visit
   if (remember) { trail.push({ ...route, top: page.scrollTop, query }); if (trail.length > 60) trail.shift(); }
   route = { view, arg };
   if (view !== "search" && query) { query = ""; $("#search").value = ""; }
@@ -399,16 +513,16 @@ function goBack() {
 page.addEventListener("scroll", () => drawLong(), { passive: true });
 addEventListener("resize", () => drawLong());
 
-const LINKS = [["home", "Home", "home"], ["recent", "Recently Added", "clock"], ["artists", "Artists", "artist"], ["albums", "Albums", "album"], ["songs", "Songs", "song"], ["favorites", "Favourites", "star"], ["downloads", "Downloads", "get"]];
+const LINKS = [["home", "Home", "home"], ["recent", "Recently Added", "clock"], ["artists", "Artists", "artist"], ["albums", "Albums", "album"], ["songs", "Songs", "song"], ["favorites", "Favourites", "star"], ["past", "Played Before", "again"], ["downloads", "Downloads", "get"]];
 function renderLinks() {
   const link = (view, arg, name, i) => html`<button class="link ${route.view === view && route.arg === arg ? "on" : ""}" data-go="${view}" ${arg ? html`data-arg="${arg}" data-menu="playlist"` : ""}>${icon(i)}<span class="cut">${name}</span>${view === "downloads" && html`<em class="badge"></em>`}</button>`;
-  show($("#links"), html`${link("home", undefined, "Home", "home")}<h4>Library</h4>${LINKS.slice(1).map(([v, n, i]) => link(v, undefined, n, i))}
-    <h4>Playlists<button data-act="new-playlist" title="New playlist">${icon("plus")}</button></h4>${mine.playlists.map(p => link("playlist", p.id, p.name, "list"))}<h4>Look</h4>${link("themes", undefined, "Theme", "theme")}`);
+  show($("#links"), html`${link("home", undefined, "Home", "home")}${link("discover", undefined, "Discover", "spark")}<h4>Library</h4>${LINKS.slice(1).map(([v, n, i]) => link(v, undefined, n, i))}
+    <h4>Playlists<button data-act="new-playlist" title="New playlist">${icon("plus")}</button></h4>${mine.playlists.map(p => link("playlist", p.id, p.name, "list"))}<h4></h4>${link("settings", undefined, "Settings", "gear")}`);
   paintBadge();
 }
 
 function paintBadge() {
-  const n = jobs.filter(j => !["done", "failed"].includes(j.state)).length, badge = $("#links .badge");
+  const n = asked().filter(j => !["done", "failed"].includes(j.state)).length, badge = $("#links .badge");
   if (badge) { badge.textContent = n || ""; badge.hidden = !n; }
 }
 
@@ -436,15 +550,16 @@ function onPlayer(next) {
   tick();
 }
 
+const toArtist = t => t.stash ? html`data-go="webartist" data-arg="${discover.people[t.id] ?? `name:${t.album_artist || t.artist}`}"` : html`data-go="artist" data-arg="${plain(t.album_artist)}"`;
 function renderNow() {
   const t = T(snap.id), el = $("#now");
   el.classList.toggle("none", !t);
   document.title = t ? `${t.title} — ${t.artist}` : "Encore";
   if (!t) { show(el, icon("song")); $("#full").hidden = true; return; }
   show(el, html`<button class="cover" data-act="full" style="${artUrl(t)}" title="Open Now Playing">${cover(t)}</button>
-    <div class="text"><b class="cut">${t.title}</b><div class="sub cut"><a data-go="artist" data-arg="${plain(t.album_artist)}">${t.artist}</a>${t.album && html` — <a data-go="album" data-arg="${t.album_id}">${t.album}</a>`}</div>
+    <div class="text"><b class="cut">${t.title}</b><div class="sub cut"><a ${toArtist(t)}>${t.artist}</a>${t.stash ? t.album && ` — ${t.album}` : t.album && html` — <a data-go="album" data-arg="${t.album_id}">${t.album}</a>`}</div>
     <div class="line"><span class="at"></span><input type="range" class="seek" min="0" max="1" step="any" aria-label="Position"><span class="left-over"></span></div></div>
-    <button data-act="love" class="${loved(t.id) ? "loved" : ""}" title="Favourite">${icon("star")}</button>`);
+    <div class="now-acts">${t.stash && html`<button data-act="keep" title="Add to Library">${icon("plus")}</button>`}<button data-act="love" class="${loved(t.id) ? "loved" : ""}" title="Favourite">${icon("star")}</button><button data-act="menu" data-menu="now" title="More">${icon("more")}</button></div>`);
   const full = $("#full");
   full.style.cssText = tint(t);
   $("#f-cover").style.cssText = artUrl(t, "l"); show($("#f-cover"), cover(t));
@@ -478,7 +593,7 @@ setInterval(() => {
   else $$(".eq u", page).forEach((el, n) => { el.style.transform = `scaleY(${(.6 + .38 * Math.sin(beat * (.9 + n % 3 * .37) + n % 3 * 2)).toFixed(2)})`; });
 }, 100);
 
-const markPlaying = () => list.length && render(true);
+const markPlaying = () => { if (list.length) render(true); else for (const el of $$(".web", page)) el.classList.toggle("on", !!snap.id && have(el.dataset.key) === snap.id); };
 
 // ---- Lyrics and queue ----------------------------------------------------
 
@@ -538,8 +653,11 @@ function renderPanel() {
     const top = body.scrollTop;
     const next = snap.queue.slice(snap.index + 1), past = snap.queue.slice(0, snap.index);
     const item = q => { const t = T(q.id); return t && html`<div class="q" data-uid="${q.uid}" data-id="${q.id}" draggable="true"><div class="thumb" style="${artUrl(t)}">${cover(t)}</div><div><b class="cut">${t.title}</b><span class="sub cut" style="display:block">${t.artist}</span></div><button data-act="unqueue" aria-label="Remove">${icon("x")}</button></div>`; };
-    show(body, html`<h3>Playing Next${next.length > 0 && html`<button data-act="clear-queue">Clear</button>`}</h3>
-      ${next.length ? next.slice(0, 300).map(item) : html`<p class="sub" style="padding:0 6px">Nothing queued.</p>`}
+    const own = next.filter(q => !q.auto), auto = next.filter(q => q.auto), coming = discover.coming.map(k => offers.get(k)).filter(Boolean);
+    show(body, html`<h3>Playing Next${own.length > 0 && html`<button data-act="clear-queue">Clear</button>`}</h3>
+      ${own.length ? own.slice(0, 300).map(item) : !coming.length && html`<p class="sub" style="padding:0 6px 6px">Nothing queued.</p>`}
+      ${coming.length > 0 && html`<p class="sub" style="padding:6px">${plural(coming.length, "more song")} on the way, starting with “${coming[0].title}”.</p>`}
+      ${auto.length > 0 && html`<h3 style="margin-top:18px">Endless Play<button data-act="endless-off">Turn Off</button></h3>${auto.map(item)}`}
       ${past.length > 0 && html`<h3 style="margin-top:22px">Earlier</h3>${past.slice(-50).reverse().map(item)}`}`);
     body.scrollTop = top;
   }
@@ -591,7 +709,10 @@ function songMenu(ids, inPlaylist) {
     [ids.every(loved) ? "Remove from Favourites" : "Add to Favourites", () => love(ids)],
     "Add to Playlist", ...mine.playlists.map(p => [p.name, () => addTo(p.id, ids)]), ["New Playlist…", () => newPlaylist(ids)], null,
     inPlaylist && [`Remove from ${inPlaylist.name}`, () => { inPlaylist.tracks = inPlaylist.tracks.filter(x => !ids.includes(x)); saveMine(); picked.clear(); render(true); }],
-    one && ["Go to Album", () => go("album", one.album_id)], one && ["Go to Artist", () => go("artist", plain(one.album_artist))],
+    one && ["More Like This", () => { dj({ do: "station", id: one.id }); toast(`Playing “${one.title}”, then more like it`); }],
+    one?.stash && ["Add to Library", () => { dj({ do: "keep", id: one.id }); toast(`“${one.title}” is now in your library`); }],
+    one?.stash && ["Not for Me", () => { const key = Object.keys(discover.ready).find(k => discover.ready[k] === one.id); if (key) dj({ do: "ban", key }); }], null,
+    one && !one.stash && ["Go to Album", () => go("album", one.album_id)], one && ["Go to Artist", () => one.stash ? go("webartist", String(discover.people[one.id] ?? `name:${one.album_artist || one.artist}`)) : go("artist", plain(one.album_artist))],
     one && ["Show in Files", () => invoke("reveal", { id: one.id }).catch(toast)],
   ];
 }
@@ -602,10 +723,15 @@ function openMenu(target, x, y) {
   let items = [];
   if (kind === "web") {
     const key = el.dataset.key, s = offers.get(key);
-    items = [["Play", () => get([key], true)], !have(key) && ["Get", () => get([key])], s.artist && null, s.artist && [`Search for ${s.artist}`, () => searchFor(s.artist)]];
+    const t = T(have(key)), dud = el.dataset.from && !/^(top|album)/.test(el.dataset.from) && !(t && !t.stash);
+    items = [["Play", () => playWeb(el)], t && ["Play Next", () => { player("queue_next", { ids: [t.id] }); toast("Playing next"); }], t && ["More Like This", () => dj({ do: "station", id: t.id })], (!t || t.stash) && ["Add to Library", () => get([key])],
+      dud && ["Not for Me", () => dj({ do: "ban", key })], s.artist && null, s.artist_id && ["Go to Artist", () => go("webartist", String(s.artist_id))], s.artist && [`Search for ${s.artist}`, () => searchFor(s.artist)]];
   } else if (kind === "song") {
     if (!picked.has(+el.dataset.i) && !el.closest("[data-list]")) { picked = new Set([anchor = +el.dataset.i]); markPicked(); }
     items = songMenu(pickedIds(el), route.view === "playlist" && playlist(route.arg));
+  } else if (kind === "now") {
+    if (!snap.id) return true;
+    items = songMenu([snap.id]).slice(3);
   } else if (kind === "album") {
     const ids = albums.get(arg).tracks.map(t => t.id);
     items = [["Play", () => play(ids, 0, false)], ["Shuffle", () => play(ids, null, true)], null, ...songMenu(ids)];
@@ -631,7 +757,16 @@ const closeMenu = () => { $("#menu").hidden = true; };
 let quiet = .5; // volume to return to after mute
 const acts = {
   "web-get": b => get([b.closest("[data-key]").dataset.key]),
-  "web-play": b => get([b.closest("[data-key]").dataset.key], true),
+  "web-play": b => playWeb(b.closest("[data-key]")),
+  "play-group": b => suggest(b.dataset.from, null),
+  station: () => dj({ do: "station", id: null }),
+  vibe: b => makeVibe(b.dataset.text),
+  "vibe-close": () => { vibeText = ""; discover.vibe = { songs: [] }; render(true); },
+  "person-all": () => { person.all = true; render(true); },
+  keep: () => { const t = T(snap.id); dj({ do: "keep", id: t.id }); toast(`“${t.title}” is now in your library`); },
+  "endless-off": () => { set({ endless: false }); toast("Endless Play is off. Turn it back on in Settings."); },
+  room: b => set({ room: +b.dataset.n }),
+  "stash-clear": () => dj({ do: "empty" }),
   "web-stop": b => { const j = jobFor(b.closest("[data-key]").dataset.key); playSoon.delete(j?.key); if (j) soulseek({ do: "cancel", job: j.id }); },
   "job-retry": b => soulseek({ do: "retry", job: jobFor(b.closest("[data-key]").dataset.key).id }),
   "jobs-clear": () => soulseek({ do: "clear_done" }),
@@ -639,7 +774,7 @@ const acts = {
   "show-all": () => { showAll = true; render(true); },
   dig,
   theme: b => { theme = localStorage.theme = b.dataset.id; applyTheme(); render(true); $(`.theme[data-id="${theme}"]`)?.focus(); },
-  toggle: () => snap.id ? player("toggle") : play([...tracks.keys()], null, true),
+  toggle: () => snap.id ? player("toggle") : play(shelf.map(t => t.id), null, true),
   next: () => player("next"), prev: () => player("prev"),
   shuffle: () => player("shuffle", { on: !snap.shuffle }),
   repeat: () => player("repeat", { mode: { off: "all", all: "one", one: "off" }[snap.repeat] }),
@@ -658,6 +793,11 @@ const acts = {
   "panel-lyrics": () => { panel = panel === "lyrics" ? "" : "lyrics"; renderPanel(); },
   "panel-queue": () => { panel = panel === "queue" ? "" : "queue"; renderPanel(); },
 };
+const set = change => dj({ do: "set", settings: { ...discover.settings, ...change } });
+/// Suggested songs play with the rest of their list behind them; others alone.
+const playWeb = el => el.dataset.from ? suggest(el.dataset.from, +el.dataset.i) : get([el.dataset.key], true);
+document.addEventListener("submit", e => { if (e.target.dataset.form === "vibe") { e.preventDefault(); makeVibe($("#vibe").value); } });
+document.addEventListener("change", e => { const name = e.target.dataset.setting; if (name) set({ [name]: e.target.checked }); });
 function searchFor(q) { $("#search").value = q; $("#search").dispatchEvent(new Event("input", { bubbles: true })); }
 function playRow(r) { const ids = rowList(r); play(ids, ids.indexOf(r.dataset.id)); }
 
@@ -680,7 +820,7 @@ document.addEventListener("click", e => {
 document.addEventListener("dblclick", e => {
   if (e.target.closest("button, a")) return;
   const r = e.target.closest(".row"); if (r) playRow(r);
-  const w = e.target.closest(".web"); if (w) get([w.dataset.key], true);
+  const w = e.target.closest(".web"); if (w) playWeb(w);
   const q = e.target.closest(".q"); if (q) player("jump", { uid: +q.dataset.uid });
 });
 document.addEventListener("contextmenu", e => { if (e.target.closest("input")) return; e.preventDefault(); closeMenu(); openMenu(e.target, e.clientX, e.clientY); });
@@ -689,6 +829,7 @@ document.addEventListener("input", e => {
   const el = e.target;
   if (el.type === "range") fill(el);
   if (el.classList.contains("seek")) { seeking = el; for (const a of $$(".at")) a.textContent = clock(el.value); }
+  if (el.id === "vibe") vibeText = el.value;
   if (el.id === "volume") player("volume", { to: +el.value });
   if (el.id === "search") { query = el.value.trim(); showAll = false; lookUp(); if (!query) { if (route.view === "search") goBack(); } else if (route.view === "search") render(); else { const q = query; go("search"); query = q; } }
 });
@@ -771,10 +912,11 @@ win.onResized(shape); shape();
 listen("player", e => onPlayer(e.payload));
 listen("position", e => { snap.position = e.payload; stamp = performance.now(); });
 listen("problem", e => toast(e.payload));
-listen("library", async () => { const had = tracks.size; await loadLibrary(); render(true); playArrivals(); renderNow(); tick(); if (panel) renderPanel(); if (tracks.size > had && had) toast(`${plural(tracks.size - had, "new song")} added`); });
+listen("discover", e => { const old = discover.coming.join(); onDiscover(e.payload); if (panel === "queue" && old !== discover.coming.join()) renderPanel(); });
+listen("library", async () => { const had = shelf.length; await loadLibrary(); render(true); playArrivals(); renderNow(); tick(); if (panel) renderPanel(); if (shelf.length > had + 1 && had) toast(`${plural(shelf.length - had, "new song")} added`); });
 
 listen("jobs", e => onJobs(e.payload));
-listen("link", e => { link = e.payload; if (["search", "webalbum", "downloads"].includes(route.view)) render(true); });
+listen("link", e => { link = e.payload; if (["search", "webalbum", "webartist", "discover", "downloads"].includes(route.view)) render(true); });
 listen("found", e => { found = e.payload; if (route.view === "search") render(true); });
 
 [mine] = await Promise.all([invoke("mine"), loadLibrary()]);
@@ -783,5 +925,6 @@ setInterval(async () => { plays = await invoke("plays"); }, 30000);
 render();
 onPlayer(await invoke("snapshot"));
 renderNow(); loadWords();
+try { onDiscover(await invoke("discover")); } catch (e) { console.warn("discover:", e); }
 // Downloads come last: whatever happens there, the player itself is up.
 { const now = await invoke("online"); link = now.link ?? "idle"; found = now.found; await onJobs(now.jobs); }

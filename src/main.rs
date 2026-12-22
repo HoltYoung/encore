@@ -1,5 +1,6 @@
 mod catalog;
 mod decode;
+mod dj;
 mod library;
 mod matching;
 mod mpris;
@@ -7,7 +8,9 @@ mod player;
 mod queue;
 mod resample;
 mod soulseek;
+mod sound;
 mod store;
+mod taste;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, http};
 
+use dj::{Discover, Dj, Msg, Wish};
 use library::{Library, Track};
 use player::{Cmd, Event, Player, Plays, Snapshot};
 use soulseek::{Ask, Found, Job, Link, News, Soulseek};
@@ -26,6 +30,13 @@ type Tracks = Arc<RwLock<HashMap<String, Track>>>;
 #[serde(default)]
 struct Config {
     folder: Option<PathBuf>,
+}
+
+impl Mine {
+    /// For the DJ: these are never cleaned up, and move to the library.
+    fn news(&self) -> Msg {
+        Msg::Mine { loved: self.favorites.clone(), listed: self.playlists.iter().flat_map(|p| p.tracks.clone()).collect() }
+    }
 }
 
 /// Favourites and playlists. The interface edits these and hands them back whole.
@@ -51,6 +62,8 @@ struct App {
     folder: PathBuf,
     soulseek: Soulseek,
     online: Arc<Mutex<Online>>,
+    dj: Dj,
+    discover: Arc<Mutex<Discover>>,
 }
 
 /// Latest news from Soulseek, for when the interface (re)loads.
@@ -96,6 +109,7 @@ fn mine(app: State<App>) -> Mine {
 fn save_mine(app: State<App>, mine: Mine) {
     let mut held = app.mine.lock().unwrap();
     store::save(&app.mine_file, &mine);
+    app.dj.send(mine.news());
     *held = mine;
 }
 
@@ -132,6 +146,31 @@ fn catalog(q: String) -> Result<catalog::Found, String> {
 #[tauri::command(async)]
 fn catalog_album(album: catalog::Album) -> Result<Vec<catalog::Song>, String> {
     catalog::album(&album)
+}
+
+#[tauri::command(async)]
+fn catalog_artist(id: Option<u64>, name: Option<String>) -> Result<catalog::Profile, String> {
+    let artist = match (id, name) {
+        (Some(id), _) => catalog::artist_by_id(id)?,
+        (None, name) => catalog::artist(&name.unwrap_or_default())?.ok_or("Not in the catalogue")?,
+    };
+    let id = artist.id;
+    Ok(catalog::Profile {
+        top: catalog::top(id)?,
+        albums: catalog::releases(&artist).unwrap_or_default(),
+        related: catalog::related(id).unwrap_or_default(),
+        artist,
+    })
+}
+
+#[tauri::command]
+fn dj(app: State<App>, wish: Wish) {
+    app.dj.send(Msg::Wish(wish));
+}
+
+#[tauri::command]
+fn discover(app: State<App>) -> Discover {
+    app.discover.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -190,7 +229,8 @@ fn main() {
         .or(config.folder)
         .unwrap_or_else(|| soulseek::downloads(&home));
 
-    let lib = Library::new(folder.clone(), &cache);
+    let stash = soulseek::stash(&home);
+    let lib = Library::new(folder.clone(), stash.clone(), &cache);
     let art = lib.art_dir.clone();
     let art_served = art.clone();
 
@@ -198,7 +238,8 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| focus(app)))
         .register_uri_scheme_protocol("art", move |_, req| serve_art(&art_served, req.uri()))
         .invoke_handler(tauri::generate_handler![
-            library, player, snapshot, plays, mine, save_mine, lyrics, reveal, catalog, catalog_album, soulseek, online, track_at
+            library, player, snapshot, plays, mine, save_mine, lyrics, reveal, catalog, catalog_album, soulseek, online, track_at,
+            catalog_artist, dj, discover
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -231,11 +272,22 @@ fn main() {
                 },
             );
             let ui = handle.clone();
+            // Listening reports from before the DJ is up wait in this channel.
+            let (to_dj, for_dj) = std::sync::mpsc::channel::<Msg>();
+            let ears = to_dj.clone();
             let player = Player::start(paths, data.join("session.json"), move |event| {
+                match &event {
+                    Event::Changed(s) => drop(ears.send(Msg::Player(s.clone()))),
+                    Event::Heard { id, part, skipped } => {
+                        let _ = ears.send(Msg::Heard { id: id.clone(), part: *part, skipped: *skipped });
+                    }
+                    _ => {}
+                }
                 let _ = match &event {
                     Event::Changed(s) => ui.emit("player", s),
                     Event::Seeked(p) | Event::Tick(p) => ui.emit("position", p),
                     Event::Problem(text) => ui.emit("problem", text),
+                    Event::Heard { .. } => Ok(()),
                 };
                 let _ = keys.send(mpris::Update::Player(event));
             });
@@ -243,6 +295,11 @@ fn main() {
             let online = Arc::new(Mutex::new(Online::default()));
             let (ui, latest) = (handle.clone(), online.clone());
             let soulseek = Soulseek::start(&home, move |news| {
+                match &news {
+                    News::Link(l) => drop(to_dj.send(Msg::Link(*l))),
+                    News::Jobs(j) => drop(to_dj.send(Msg::Jobs(j.clone()))),
+                    News::Found(_) => {}
+                }
                 let mut latest = latest.lock().unwrap();
                 let _ = match news {
                     News::Link(l) => {
@@ -260,22 +317,56 @@ fn main() {
                 };
             });
             let mine_file = data.join("mine.json");
+            let mine: Mine = store::load(&mine_file);
+            let lib = Arc::new(lib);
+            // Both the folder watcher and the DJ ask for this, one at a time.
+            let rescan = {
+                let (scanner, player, handle) = (lib.clone(), player.clone(), handle.clone());
+                let turn = Arc::new(Mutex::new(()));
+                move || {
+                    let _turn = turn.lock().unwrap();
+                    refresh(scanner.scan());
+                    player.send(Cmd::LibraryChanged);
+                    let _ = handle.emit("library", ());
+                }
+            };
+            let discover = Arc::new(Mutex::new(Discover::default()));
+            let (ui, shown, toaster) = (handle.clone(), discover.clone(), handle.clone());
+            let Msg::Mine { loved, listed } = mine.news() else { unreachable!("news() says Mine") };
+            let dj = dj::start(dj::Setup {
+                tracks: tracks.clone(),
+                player: player.clone(),
+                soulseek: soulseek.clone(),
+                root: folder.clone(),
+                stash,
+                file: data.join("dj.json"),
+                sound_file: cache.join("sound.json"),
+                loved,
+                listed,
+                rescan: Box::new(rescan.clone()),
+                tell: Box::new(move |view| {
+                    let _ = ui.emit("discover", &view);
+                    *shown.lock().unwrap() = view;
+                }),
+                toast: Box::new(move |text| drop(toaster.emit("problem", text))),
+            });
+            let relay = dj.clone();
+            std::thread::spawn(move || for_dj.into_iter().for_each(|m| relay.send(m)));
             app.manage(App {
                 tracks,
                 player: player.clone(),
-                mine: Mutex::new(store::load(&mine_file)),
+                mine: Mutex::new(mine),
                 mine_file,
                 folder,
                 soulseek,
                 online,
+                dj: dj.clone(),
+                discover,
             });
 
-            let lib = Arc::new(lib);
-            let scanner = lib.clone();
             lib.watch(move || {
-                refresh(scanner.scan());
-                player.send(Cmd::LibraryChanged);
-                let _ = handle.emit("library", ());
+                rescan();
+                dj.send(Msg::Library);
             });
             Ok(())
         })

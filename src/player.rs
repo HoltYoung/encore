@@ -46,6 +46,9 @@ pub enum Cmd {
     Reorder { uid: u64, before: Option<u64> },
     Jump { uid: u64 },
     ClearUpcoming,
+    /// Endless play: add songs behind everything else.
+    QueueAuto { ids: Vec<String> },
+    ClearAuto,
     /// Files came or went.
     LibraryChanged,
     #[serde(skip)]
@@ -73,6 +76,9 @@ pub enum Event {
     Seeked(f64),
     Tick(f64),
     Problem(String),
+    /// The listener is done with a song: how much of it they had, 0 to 1, and
+    /// whether they pressed Next to get away from it.
+    Heard { id: String, part: f64, skipped: bool },
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -335,6 +341,13 @@ impl Engine {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        match &cmd {
+            Cmd::Next => self.leave(true),
+            Cmd::Prev if self.position() <= 3.0 => self.leave(false),
+            Cmd::Play { ids, .. } if !ids.is_empty() => self.leave(false),
+            Cmd::Jump { .. } => self.leave(false),
+            _ => {}
+        }
         match cmd {
             Cmd::Play { ids, start, shuffle } => {
                 if ids.is_empty() {
@@ -401,6 +414,14 @@ impl Engine {
                 self.queue.clear_upcoming();
                 self.recheck_next();
             }
+            Cmd::QueueAuto { ids } => {
+                self.queue.append_auto(ids);
+                self.recheck_next();
+            }
+            Cmd::ClearAuto => {
+                self.queue.clear_auto();
+                self.recheck_next();
+            }
             Cmd::LibraryChanged => {
                 let before = self.queue.current().map(|i| i.uid);
                 let paths = self.paths.clone();
@@ -417,6 +438,18 @@ impl Engine {
                 }
             }
             Cmd::Quit(_) => unreachable!("handled in run"),
+        }
+    }
+
+    /// Report how much of the current song was heard before moving off it.
+    fn leave(&self, skipped: bool) {
+        let (at, length) = (self.position(), self.duration());
+        if let Some(item) = self.queue.current()
+            && at > 1.0
+            && length > 0.0
+        {
+            let part = (at / length).clamp(0.0, 1.0);
+            (self.on_event)(Event::Heard { id: item.id.clone(), part, skipped: skipped && part < 0.8 });
         }
     }
 
@@ -657,7 +690,9 @@ impl Engine {
         let heard = f.heard.load(Acquire);
         let mut moved = false;
         while f.segments.len() > 1 && heard >= f.segments[1].start {
-            f.segments.pop_front();
+            if let Some(s) = f.segments.pop_front() {
+                (self.on_event)(Event::Heard { id: s.item.id, part: 1.0, skipped: false });
+            }
             moved = true;
         }
         let ended = f.done && heard >= f.pushed && f.spilled == f.spill.len();
@@ -681,6 +716,9 @@ impl Engine {
             self.changed();
         }
         if ended && self.playing {
+            if let Some(i) = self.queue.current() {
+                (self.on_event)(Event::Heard { id: i.id.clone(), part: 1.0, skipped: false });
+            }
             self.finish();
             self.changed();
         }

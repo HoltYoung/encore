@@ -7,6 +7,9 @@ pub struct Item {
     /// Unique per queue entry, since one song may be queued twice.
     pub uid: u64,
     pub id: String,
+    /// Added by endless play, not by the listener.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -36,7 +39,7 @@ impl Queue {
         ids.into_iter()
             .map(|id| {
                 self.next_uid += 1;
-                Item { uid: self.next_uid, id }
+                Item { uid: self.next_uid, id, auto: false }
             })
             .collect()
     }
@@ -105,10 +108,31 @@ impl Queue {
         self.original.splice(at..at, uids);
     }
 
+    /// Add to the end of what the listener queued, ahead of endless play's additions.
     pub fn append(&mut self, ids: Vec<String>) {
         let new = self.make(ids);
         self.original.extend(new.iter().map(|i| i.uid));
+        let first = (self.pos + 1).min(self.items.len());
+        let at = self.items[first..].iter().position(|i| i.auto).map_or(self.items.len(), |n| first + n);
+        self.items.splice(at..at, new);
+    }
+
+    /// Songs endless play adds, last of all.
+    pub fn append_auto(&mut self, ids: Vec<String>) {
+        let mut new = self.make(ids);
+        for i in &mut new {
+            i.auto = true;
+        }
+        self.original.extend(new.iter().map(|i| i.uid));
         self.items.extend(new);
+    }
+
+    /// Drop what endless play added after the current song.
+    pub fn clear_auto(&mut self) {
+        let first = (self.pos + 1).min(self.items.len());
+        let gone: Vec<u64> = self.items[first..].iter().filter(|i| i.auto).map(|i| i.uid).collect();
+        self.items.retain(|i| !gone.contains(&i.uid));
+        self.original.retain(|u| !gone.contains(u));
     }
 
     /// Remove an entry. The one playing now cannot be removed.
@@ -239,6 +263,20 @@ mod tests {
         q.repeat = Repeat::One;
         assert_eq!(q.after(uid(&q, 1)).unwrap().id, "1");
         assert_eq!(q.step(true), Some(1));
+    }
+
+    #[test]
+    fn endless_songs_stay_behind_chosen_ones() {
+        let mut q = q(2);
+        q.append_auto(vec!["a".into(), "b".into()]);
+        q.append(vec!["mine".into()]);
+        assert_eq!(ids(&q), "0 1 mine a b");
+        // Once an added song is playing, new choices still come before the rest.
+        q.pos = 3;
+        q.append(vec!["more".into()]);
+        assert_eq!(ids(&q), "0 1 mine a more b");
+        q.clear_auto();
+        assert_eq!((ids(&q).as_str(), q.current().unwrap().id.as_str()), ("0 1 mine a more", "a"));
     }
 
     #[test]

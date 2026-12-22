@@ -94,7 +94,7 @@ async fn serve(
             Event::Changed(s) => {
                 show(&p, &s, &mut shown, &card).await?;
             }
-            Event::Problem(_) => {}
+            Event::Problem(_) | Event::Heard { .. } => {}
         }
     }
     Ok(())
