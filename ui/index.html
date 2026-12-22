@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Encore</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="window">
+  <nav id="side" data-tauri-drag-region>
+    <div class="lights" data-tauri-drag-region>
+      <button data-win="close" aria-label="Close"></button>
+      <button data-win="minimize" aria-label="Minimise"></button>
+      <button data-win="toggleMaximize" aria-label="Maximise"></button>
+    </div>
+    <label class="search"><svg><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search or get any song" spellcheck="false" autocomplete="off"></label>
+    <div id="links"></div>
+  </nav>
+  <main id="main">
+    <div class="drag" data-tauri-drag-region></div>
+    <div id="page" tabindex="-1"></div>
+  </main>
+  <aside id="panel" aria-label="Queue and lyrics"><div id="panel-body"></div></aside>
+  <footer id="bar">
+    <div class="transport">
+      <button data-act="shuffle" id="b-shuffle" title="Shuffle"><svg><use href="#i-shuffle"/></svg></button>
+      <button data-act="prev" title="Previous"><svg><use href="#i-prev"/></svg></button>
+      <button data-act="toggle" class="big" id="b-play" title="Play"><svg><use href="#i-play"/></svg></button>
+      <button data-act="next" title="Next"><svg><use href="#i-next"/></svg></button>
+      <button data-act="repeat" id="b-repeat" title="Repeat"><svg><use href="#i-repeat"/></svg></button>
+    </div>
+    <div class="now" id="now"></div>
+    <div class="extras">
+      <button data-act="panel-lyrics" id="b-lyrics" title="Lyrics"><svg><use href="#i-lyrics"/></svg></button>
+      <button data-act="panel-queue" id="b-queue" title="Playing Next"><svg><use href="#i-queue"/></svg></button>
+      <button data-act="mute" id="b-mute" title="Mute"><svg><use href="#i-volume"/></svg></button>
+      <input type="range" id="volume" min="0" max="1" step="0.01" aria-label="Volume">
+    </div>
+  </footer>
+  <section id="full" aria-label="Now Playing" hidden>
+    <div class="backdrop"><i></i><i></i></div>
+    <div class="drag" data-tauri-drag-region></div>
+    <button class="close" data-act="full" title="Close"><svg><use href="#i-down"/></svg></button>
+    <div class="stage">
+      <div class="left">
+        <div class="cover" id="f-cover"></div>
+        <div class="titles"><div><b id="f-title"></b><span id="f-artist"></span></div><button data-act="love" id="f-love" title="Favourite"><svg><use href="#i-star"/></svg></button></div>
+        <div class="scrub"><input type="range" class="seek" min="0" max="1" step="any" aria-label="Position"><div class="times"><span class="at"></span><em id="f-format"></em><span class="left-over"></span></div></div>
+        <div class="transport">
+          <button data-act="shuffle" id="f-shuffle" title="Shuffle"><svg><use href="#i-shuffle"/></svg></button>
+          <button data-act="prev" title="Previous"><svg><use href="#i-prev"/></svg></button>
+          <button data-act="toggle" class="big" id="f-play" title="Play"><svg><use href="#i-play"/></svg></button>
+          <button data-act="next" title="Next"><svg><use href="#i-next"/></svg></button>
+          <button data-act="repeat" id="f-repeat" title="Repeat"><svg><use href="#i-repeat"/></svg></button>
+        </div>
+      </div>
+      <div class="words" id="f-lyrics"></div>
+    </div>
+  </section>
+  <div id="menu" role="menu" hidden></div>
+  <div id="toast" role="status"></div>
+  <dialog id="ask"><form method="dialog"><h3></h3><input spellcheck="false" maxlength="80"><div><button value="no" formnovalidate>Cancel</button><button value="ok" class="go">OK</button></div></form></dialog>
+</div>
+<svg id="sprites" aria-hidden="true">
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.6c0-1 1.1-1.6 2-1.1l11.2 6.9c.8.5.8 1.7 0 2.2L9 19.5c-.9.5-2-.1-2-1.1z" transform="translate(-1 .5)"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="5.5" y="4" width="4.6" height="16" rx="1.4"/><rect x="13.9" y="4" width="4.6" height="16" rx="1.4"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M2.5 6.7c0-.9 1-1.4 1.7-.9l7.3 5.3V6.7c0-.9 1-1.4 1.7-.9l7.6 5.4c.6.4.6 1.2 0 1.6l-7.6 5.4c-.7.5-1.7 0-1.7-.9v-4.4l-7.3 5.3c-.7.5-1.7 0-1.7-.9z"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path transform="matrix(-1 0 0 1 24 0)" d="M2.5 6.7c0-.9 1-1.4 1.7-.9l7.3 5.3V6.7c0-.9 1-1.4 1.7-.9l7.6 5.4c.6.4.6 1.2 0 1.6l-7.6 5.4c-.7.5-1.7 0-1.7-.9v-4.4l-7.3 5.3c-.7.5-1.7 0-1.7-.9z"/></symbol>
+  <symbol id="i-shuffle" viewBox="0 0 24 24"><path class="l" d="M3 7h3.2c1.5 0 2.8.7 3.7 1.9l4.2 6.2c.9 1.2 2.2 1.9 3.7 1.9H21M3 17h3.2c1.5 0 2.8-.7 3.7-1.9l.6-.9M13.5 9.8l.6-.9C15 7.700 16.300 7 17.800 7H21M18.500 4.200 21.300 7l-2.800 2.800M18.500 14.200l2.800 2.800-2.800 2.800"/></symbol>
+  <symbol id="i-repeat" viewBox="0 0 24 24"><path class="l" d="M4 11.500V10c0-2 1.500-3.500 3.500-3.500H20M17.300 3.600 20.200 6.500l-2.900 2.900M20 12.500V14c0 2-1.500 3.500-3.500 3.500H4M6.700 20.400 3.800 17.500l2.900-2.900"/></symbol>
+  <symbol id="i-repeat1" viewBox="0 0 24 24"><path class="l" d="M4 11.500V10c0-2 1.500-3.500 3.500-3.500H14M20 12.500V14c0 2-1.500 3.500-3.500 3.500H4M6.700 20.400 3.800 17.500l2.900-2.900M18 4l2-1.300V9.500"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9.500c0-.6.400-1 1-1h3l4.300-3.700c.6-.6 1.700-.1 1.700.8v12.800c0 .9-1.100 1.400-1.700.8L7 15.500H4c-.6 0-1-.4-1-1z"/><path class="l" d="M16 9c1.600 1.700 1.600 4.300 0 6M18.700 6.500c3.100 3 3.100 8 0 11"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 24 24"><path d="M3 9.500c0-.6.400-1 1-1h3l4.300-3.700c.6-.6 1.700-.1 1.700.8v12.800c0 .9-1.100 1.400-1.700.8L7 15.500H4c-.6 0-1-.4-1-1z"/><path class="l" d="m16.500 9.500 5 5m0-5-5 5"/></symbol>
+  <symbol id="i-lyrics" viewBox="0 0 24 24"><path class="l" d="M6 4h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-5l-4.500 3.500V17H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z"/><path d="M7.500 9.300c0-.9.700-1.500 1.500-1.500 1 0 1.700.8 1.700 1.800 0 1.700-1 2.900-2.400 3.200-.4.100-.6-.4-.3-.7.500-.3.800-.7.900-1.200-.8 0-1.400-.7-1.400-1.600zm5.300 0c0-.9.700-1.500 1.500-1.500 1 0 1.700.8 1.700 1.800 0 1.700-1 2.900-2.400 3.200-.4.100-.6-.4-.3-.7.500-.3.800-.7.900-1.200-.8 0-1.400-.7-1.400-1.600z"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24"><path class="l" d="M9 6.500h11.500M9 12h11.500M9 17.500h11.500"/><circle cx="4.500" cy="6.500" r="1.400"/><circle cx="4.500" cy="12" r="1.400"/><circle cx="4.500" cy="17.500" r="1.400"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path class="l" d="M10.500 17a6.500 6.500 0 1 0 0-13 6.500 6.500 0 0 0 0 13zM15.300 15.300 20.500 20.500"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path class="l" d="M4 11 12 4l8 7v7.500a1.500 1.500 0 0 1-1.500 1.500H15v-5.500H9V20H5.500A1.500 1.500 0 0 1 4 18.500z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><path class="l" d="M12 20.500a8.500 8.500 0 1 0 0-17 8.500 8.500 0 0 0 0 17zM12 7.500V12l3 2"/></symbol>
+  <symbol id="i-artist" viewBox="0 0 24 24"><path class="l" d="M15 11.500a3.800 3.800 0 1 0-3-6M14.500 11 5.200 19.600a1.200 1.200 0 0 1-1.700-1.700L12 8.500M12 5.500 11.500 8.500l3 3"/></symbol>
+  <symbol id="i-album" viewBox="0 0 24 24"><path class="l" d="M5.500 8.500h13A1.500 1.500 0 0 1 20 10v8.500a1.500 1.500 0 0 1-1.500 1.500h-13A1.500 1.500 0 0 1 4 18.500V10a1.500 1.500 0 0 1 1.500-1.500zM6 5.800h12M8 3.200h8"/></symbol>
+  <symbol id="i-song" viewBox="0 0 24 24"><path class="l" d="M9.500 17V5.800l9-1.900v11.300"/><ellipse cx="7" cy="17.300" rx="3" ry="2.500"/><ellipse cx="16" cy="15.500" rx="3" ry="2.500"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path class="s" d="m12 3.500 2.600 5.400 5.900.8-4.300 4.100 1.100 5.900L12 16.900l-5.300 2.800 1.100-5.900-4.300-4.100 5.900-.8z"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path class="l" d="M4 6h11M4 11h11M4 16h6"/><path class="l" d="M17.500 17.500V9.500l3-.8"/><circle cx="15.500" cy="17.700" r="2.200"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path class="l" d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.500" cy="12" r="1.800"/><circle cx="12" cy="12" r="1.800"/><circle cx="18.500" cy="12" r="1.800"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path class="l" d="m5 9 7 7 7-7"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path class="l" d="m15 5-7 7 7 7"/></symbol>
+  <symbol id="i-get" viewBox="0 0 24 24"><path class="l" d="M12 4v11M7.500 10.800 12 15.300l4.500-4.500M5 19.500h14"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><path class="l" d="M12 20.500a8.500 8.500 0 1 1 8.500-8.500c0 2.200-1.600 3.200-3.300 3.200h-2.100c-1.700 0-2.300 1.600-1.500 2.800.7 1 .1 2.500-1.600 2.500z"/><circle cx="8" cy="11" r="1.200"/><circle cx="11.500" cy="7.700" r="1.200"/><circle cx="15.800" cy="9.600" r="1.200"/></symbol>
+  <symbol id="i-again" viewBox="0 0 24 24"><path class="l" d="M19 12a7 7 0 1 1-2.200-5.100M19.500 3.500v4.200h-4.200"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path class="l" d="m6 6 12 12M18 6 6 18"/></symbol>
+</svg>
+<script type="module" src="app.js"></script>
+</body>
+</html>

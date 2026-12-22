@@ -1,0 +1,725 @@
+//! The playback engine. One thread owns the queue, decodes ahead into a ring
+//! buffer and keeps track of what the listener is actually hearing; the audio
+//! callback only empties that buffer. The next song is decoded straight after
+//! the current one, so albums play without gaps.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::{Deserialize, Serialize};
+
+use crate::decode::Source;
+use crate::queue::{Item, Queue, Repeat};
+use crate::resample::Resampler;
+
+const RATE: u32 = 48_000;
+/// How far ahead of the listener we decode.
+const AHEAD_FRAMES: usize = RATE as usize * 3 / 2;
+/// Let the sound card sleep after being paused this long.
+const IDLE: Duration = Duration::from_secs(4);
+
+/// Track id to (file, length in seconds). Shared with the library.
+pub type Paths = Arc<RwLock<HashMap<String, (PathBuf, f64)>>>;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Cmd {
+    Play { ids: Vec<String>, start: Option<usize>, shuffle: Option<bool> },
+    Toggle,
+    Resume,
+    Pause,
+    Next,
+    Prev,
+    Seek { to: f64 },
+    SeekBy { by: f64 },
+    Volume { to: f32 },
+    Shuffle { on: bool },
+    Repeat { mode: Repeat },
+    QueueNext { ids: Vec<String> },
+    QueueLast { ids: Vec<String> },
+    Remove { uid: u64 },
+    Reorder { uid: u64, before: Option<u64> },
+    Jump { uid: u64 },
+    ClearUpcoming,
+    /// Files came or went.
+    LibraryChanged,
+    #[serde(skip)]
+    Quit(Sender<()>),
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub playing: bool,
+    pub id: Option<String>,
+    pub uid: Option<u64>,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f32,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub queue: Vec<Item>,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Changed(Snapshot),
+    /// The position jumped for a reason other than time passing.
+    Seeked(f64),
+    Tick(f64),
+    Problem(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Plays {
+    pub count: u32,
+    pub last: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Session {
+    queue: Queue,
+    position: f64,
+    volume: Option<f32>,
+    plays: HashMap<String, Plays>,
+}
+
+#[derive(Clone)]
+pub struct Player {
+    tx: Sender<Cmd>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    plays: Arc<Mutex<HashMap<String, Plays>>>,
+}
+
+impl Player {
+    pub fn start(paths: Paths, session_file: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Self {
+        let (tx, rx) = channel();
+        let session: Session = crate::store::load(&session_file);
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let plays = Arc::new(Mutex::new(session.plays));
+        let mut engine = Engine {
+            queue: session.queue,
+            volume: session.volume.unwrap_or(0.8).clamp(0.0, 1.0),
+            playing: false,
+            resume_at: session.position,
+            out: None,
+            feed: None,
+            paths,
+            session_file,
+            snapshot: snapshot.clone(),
+            plays: plays.clone(),
+            on_event: Box::new(on_event),
+            idle_since: Instant::now(),
+            dirty: false,
+        };
+        std::thread::Builder::new()
+            .name("player".into())
+            .spawn(move || {
+                engine.changed();
+                engine.run(rx)
+            })
+            .expect("player thread");
+        Self { tx, snapshot, plays }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    pub fn plays(&self) -> HashMap<String, Plays> {
+        self.plays.lock().unwrap().clone()
+    }
+
+    /// Stop the sound and write the session to disk.
+    pub fn quit(&self) {
+        let (tx, rx) = channel();
+        self.send(Cmd::Quit(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+// ---- Audio callback side -------------------------------------------------
+
+/// A run of audio handed to the callback, with its own clock. A seek or skip
+/// hands over a new one, so old and new positions can never be confused.
+struct Reel {
+    samples: rtrb::Consumer<f32>,
+    heard: Arc<AtomicU64>,
+}
+
+struct Shared {
+    playing: AtomicBool,
+    gain: AtomicU32,
+    failed: AtomicBool,
+}
+
+struct Output {
+    _stream: cpal::Stream,
+    shared: Arc<Shared>,
+    reels: Sender<Reel>,
+}
+
+impl Output {
+    fn open() -> Result<Self, String> {
+        let device = cpal::default_host().default_output_device().ok_or("no audio output found")?;
+        let config = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: RATE,
+            buffer_size: cpal::BufferSize::Fixed(1024),
+        };
+        let shared = Arc::new(Shared {
+            playing: AtomicBool::new(false),
+            gain: AtomicU32::new(0),
+            failed: AtomicBool::new(false),
+        });
+        let (reels, incoming) = channel();
+        let build = |config| {
+            let failed = shared.clone();
+            device.build_output_stream(
+                config,
+                callback(shared.clone(), incoming),
+                move |e: cpal::Error| match e.kind() {
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {}
+                    _ => {
+                        eprintln!("audio output: {e}");
+                        failed.failed.store(true, Release)
+                    }
+                },
+                None,
+            )
+        };
+        let stream = build(config).map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self { _stream: stream, shared, reels })
+    }
+}
+
+fn callback(shared: Arc<Shared>, incoming: Receiver<Reel>) -> impl FnMut(&mut [f32], &cpal::OutputCallbackInfo) {
+    let mut reel: Option<Reel> = None;
+    let mut waiting: Option<Reel> = None;
+    // Short ramps instead of hard cuts, so pausing and seeking never click.
+    let (mut fade, mut gain) = (0f32, None::<f32>);
+    let step = 1.0 / (RATE as f32 * 0.012);
+    move |data, _| {
+        while let Ok(r) = incoming.try_recv() {
+            waiting = Some(r);
+        }
+        let playing = shared.playing.load(Acquire);
+        let target_gain = f32::from_bits(shared.gain.load(Relaxed));
+        let mut g = gain.unwrap_or(target_gain);
+        let mut heard = 0;
+        for frame in data.chunks_exact_mut(2) {
+            if waiting.is_some() && (fade <= 0.0 || reel.is_none()) {
+                if let Some(r) = &reel {
+                    r.heard.fetch_add(heard, Release);
+                }
+                heard = 0;
+                fade = 0.0;
+                reel = waiting.take();
+            }
+            let up = playing && waiting.is_none();
+            fade = if up { (fade + step).min(1.0) } else { (fade - step).max(0.0) };
+            g += (target_gain - g) * 0.002;
+            let mut out = [0.0; 2];
+            if fade > 0.0 {
+                match reel.as_mut().map(|r| (r.samples.pop(), r.samples.pop())) {
+                    Some((Ok(l), Ok(r))) => {
+                        out = [l * fade * g, r * fade * g];
+                        heard += 1;
+                    }
+                    // Ran dry: nothing audible left to fade.
+                    _ => fade = 0.0,
+                }
+            }
+            frame.copy_from_slice(&out);
+        }
+        gain = Some(g);
+        if let Some(r) = &reel {
+            r.heard.fetch_add(heard, Release);
+        }
+    }
+}
+
+// ---- Engine side ---------------------------------------------------------
+
+/// Where one song starts within a reel.
+struct Segment {
+    start: u64,
+    item: Item,
+    /// Seconds into the song at `start`.
+    offset: f64,
+    counted: bool,
+}
+
+struct Feed {
+    samples: rtrb::Producer<f32>,
+    heard: Arc<AtomicU64>,
+    pushed: u64,
+    segments: VecDeque<Segment>,
+    source: Option<Source>,
+    resampler: Option<Resampler>,
+    /// Converted audio that did not fit in the ring yet.
+    spill: Vec<f32>,
+    spilled: usize,
+    /// Everything there is to play has been decoded.
+    done: bool,
+}
+
+struct Engine {
+    queue: Queue,
+    volume: f32,
+    playing: bool,
+    /// Position to use when no feed exists (startup, idle).
+    resume_at: f64,
+    out: Option<Output>,
+    feed: Option<Feed>,
+    paths: Paths,
+    session_file: PathBuf,
+    snapshot: Arc<Mutex<Snapshot>>,
+    plays: Arc<Mutex<HashMap<String, Plays>>>,
+    on_event: Box<dyn Fn(Event) + Send>,
+    idle_since: Instant,
+    dirty: bool,
+}
+
+impl Engine {
+    fn run(&mut self, rx: Receiver<Cmd>) {
+        let mut last_tick = Instant::now();
+        let mut last_save = Instant::now();
+        loop {
+            let wait = match (self.playing, self.out.is_some()) {
+                (true, _) => 15,
+                (false, true) => 200,
+                (false, false) => 2000,
+            };
+            match rx.recv_timeout(Duration::from_millis(wait)) {
+                Ok(Cmd::Quit(done)) => {
+                    self.set_playing(false);
+                    self.save();
+                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = done.send(());
+                    return;
+                }
+                Ok(cmd) => {
+                    self.handle(cmd);
+                    self.changed();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.check_output();
+            self.fill();
+            self.follow();
+            if self.playing && last_tick.elapsed() > Duration::from_millis(500) {
+                last_tick = Instant::now();
+                let p = self.position();
+                self.snapshot.lock().unwrap().position = p;
+                (self.on_event)(Event::Tick(p));
+                self.dirty = true;
+            }
+            if self.dirty && last_save.elapsed() > Duration::from_secs(5) {
+                last_save = Instant::now();
+                self.save();
+            }
+        }
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Play { ids, start, shuffle } => {
+                if ids.is_empty() {
+                    return;
+                }
+                self.queue.play(ids, start, shuffle);
+                self.cue(0.0);
+                self.set_playing(true);
+            }
+            Cmd::Toggle => {
+                let on = !self.playing;
+                self.set_playing(on)
+            }
+            Cmd::Resume => self.set_playing(true),
+            Cmd::Pause => self.set_playing(false),
+            Cmd::Next => match self.queue.step(true) {
+                Some(i) => self.go(i),
+                None => self.finish(),
+            },
+            Cmd::Prev => {
+                if self.position() > 3.0 {
+                    self.cue(0.0)
+                } else if let Some(i) = self.queue.step(false) {
+                    self.go(i)
+                }
+            }
+            Cmd::Seek { to } => self.seek(to),
+            Cmd::SeekBy { by } => self.seek(self.position() + by),
+            Cmd::Volume { to } => {
+                self.volume = to.clamp(0.0, 1.0);
+                self.apply_gain();
+            }
+            Cmd::Shuffle { on } => {
+                self.queue.set_shuffle(on);
+                self.recheck_next();
+            }
+            Cmd::Repeat { mode } => {
+                self.queue.repeat = mode;
+                self.recheck_next();
+            }
+            Cmd::QueueNext { ids } => {
+                self.queue.insert_next(ids);
+                self.recheck_next();
+            }
+            Cmd::QueueLast { ids } => {
+                self.queue.append(ids);
+                self.recheck_next();
+            }
+            Cmd::Remove { uid } => {
+                self.queue.remove(uid);
+                self.recheck_next();
+            }
+            Cmd::Reorder { uid, before } => {
+                self.queue.reorder(uid, before);
+                self.recheck_next();
+            }
+            Cmd::Jump { uid } => {
+                if let Some(i) = self.queue.index_of(uid) {
+                    self.go(i);
+                    self.set_playing(true);
+                }
+            }
+            Cmd::ClearUpcoming => {
+                self.queue.clear_upcoming();
+                self.recheck_next();
+            }
+            Cmd::LibraryChanged => {
+                let before = self.queue.current().map(|i| i.uid);
+                let paths = self.paths.clone();
+                let paths = paths.read().unwrap();
+                self.queue.retain(|id| paths.contains_key(id));
+                drop(paths);
+                if self.queue.current().map(|i| i.uid) != before {
+                    self.cue(0.0);
+                    if self.queue.items.is_empty() {
+                        self.set_playing(false);
+                    }
+                } else {
+                    self.recheck_next();
+                }
+            }
+            Cmd::Quit(_) => unreachable!("handled in run"),
+        }
+    }
+
+    fn duration(&self) -> f64 {
+        let paths = self.paths.read().unwrap();
+        self.queue.current().and_then(|i| paths.get(&i.id)).map_or(0.0, |p| p.1)
+    }
+
+    fn position(&self) -> f64 {
+        match &self.feed {
+            Some(f) => f.segments.front().map_or(0.0, |s| {
+                s.offset + f.heard.load(Acquire).saturating_sub(s.start) as f64 / RATE as f64
+            }),
+            None => self.resume_at,
+        }
+    }
+
+    fn seek(&mut self, to: f64) {
+        let end = self.duration();
+        let to = if end > 0.0 { to.clamp(0.0, (end - 0.25).max(0.0)) } else { to.max(0.0) };
+        self.cue(to);
+        (self.on_event)(Event::Seeked(to));
+    }
+
+    fn go(&mut self, index: usize) {
+        self.queue.pos = index;
+        self.cue(0.0);
+    }
+
+    /// Point playback at `at` seconds into the current queue entry.
+    fn cue(&mut self, at: f64) {
+        self.feed = None;
+        self.resume_at = at;
+        if self.playing {
+            self.load();
+        }
+    }
+
+    /// Start decoding the current entry and hand the callback its new reel.
+    fn load(&mut self) {
+        let Some(item) = self.queue.current().cloned() else { return };
+        if self.out.is_none() {
+            match Output::open() {
+                Ok(o) => self.out = Some(o),
+                Err(e) => {
+                    self.playing = false;
+                    (self.on_event)(Event::Problem(format!("No sound: {e}")));
+                    return;
+                }
+            }
+            self.apply_gain();
+        }
+        let (samples, consumer) = rtrb::RingBuffer::new(AHEAD_FRAMES * 2);
+        let heard = Arc::new(AtomicU64::new(0));
+        let mut feed = Feed {
+            samples,
+            heard: heard.clone(),
+            pushed: 0,
+            segments: VecDeque::new(),
+            source: None,
+            resampler: None,
+            spill: vec![],
+            spilled: 0,
+            done: false,
+        };
+        let at = self.resume_at;
+        feed.source = self.open(&item, at);
+        let failed = feed.source.is_none();
+        feed.segments.push_back(Segment { start: 0, item, offset: at, counted: false });
+        self.feed = Some(feed);
+        if failed {
+            self.skip_broken();
+            return;
+        }
+        // Have audio ready before the callback asks for it.
+        self.fill();
+        if let Some(o) = &self.out {
+            let _ = o.reels.send(Reel { samples: consumer, heard });
+        }
+    }
+
+    fn open(&self, item: &Item, at: f64) -> Option<Source> {
+        let path = self.paths.read().unwrap().get(&item.id).map(|p| p.0.clone())?;
+        match Source::open(&path, at, RATE) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                (self.on_event)(Event::Problem(format!("Can’t play “{name}”")));
+                None
+            }
+        }
+    }
+
+    /// The current file will not open: drop it from the queue and move on.
+    fn skip_broken(&mut self) {
+        self.feed = None;
+        self.resume_at = 0.0;
+        let Some(uid) = self.queue.current().map(|i| i.uid) else { return };
+        if self.queue.pos + 1 < self.queue.items.len() {
+            self.queue.pos += 1;
+            self.queue.remove(uid);
+            self.load();
+        } else {
+            self.set_playing(false);
+        }
+    }
+
+    fn set_playing(&mut self, on: bool) {
+        let on = on && self.queue.current().is_some();
+        if on && self.feed.is_none() {
+            self.playing = true;
+            self.load();
+        }
+        // load() may have given up.
+        self.playing = on && self.feed.is_some();
+        self.idle_since = Instant::now();
+        if let Some(o) = &self.out {
+            o.shared.playing.store(self.playing, Release);
+        }
+    }
+
+    fn apply_gain(&self) {
+        if let Some(o) = &self.out {
+            // Squared, so the slider feels even to the ear.
+            o.shared.gain.store((self.volume * self.volume).to_bits(), Relaxed);
+        }
+    }
+
+    /// Close the output when idle, and recover if the device went away.
+    fn check_output(&mut self) {
+        let Some(o) = &self.out else { return };
+        let failed = o.shared.failed.load(Acquire);
+        if failed || (!self.playing && self.idle_since.elapsed() > IDLE) {
+            self.resume_at = self.position();
+            self.feed = None;
+            self.out = None;
+            if self.playing {
+                self.load();
+                let on = self.playing;
+                self.set_playing(on);
+                self.changed();
+            }
+        }
+    }
+
+    /// The queue changed. If we already decoded into a song that is no longer
+    /// next, throw that part away.
+    fn recheck_next(&mut self) {
+        let position = self.position();
+        let Some(f) = &mut self.feed else { return };
+        f.done = false;
+        if f.segments.len() > 1 {
+            let next = self.queue.after(f.segments[0].item.uid).map(|i| i.uid);
+            if next != Some(f.segments[1].item.uid) {
+                self.cue(position);
+            }
+        }
+    }
+
+    /// Decode until the ring is full.
+    fn fill(&mut self) {
+        let mut buf = vec![];
+        let mut broken = 0;
+        loop {
+            let Some(f) = &mut self.feed else { return };
+            // First, whatever did not fit last time.
+            let rest = f.spill.len() - f.spilled;
+            let n = rest.min(f.samples.slots()) & !1;
+            if n > 0 {
+                if let Ok(chunk) = f.samples.write_chunk_uninit(n) {
+                    chunk.fill_from_iter(f.spill[f.spilled..f.spilled + n].iter().copied());
+                }
+                f.spilled += n;
+                f.pushed += n as u64 / 2;
+            }
+            if n < rest || f.done {
+                return;
+            }
+            f.spill.clear();
+            f.spilled = 0;
+
+            if let Some(source) = &mut f.source {
+                if source.read(&mut buf) {
+                    let rate = source.rate();
+                    if f.resampler.as_ref().is_none_or(|r| r.in_rate != rate) {
+                        if let Some(mut old) = f.resampler.take() {
+                            old.finish(&mut f.spill);
+                        }
+                        f.resampler = Some(Resampler::new(rate, RATE));
+                    }
+                    f.resampler.as_mut().unwrap().process(&buf, &mut f.spill);
+                } else {
+                    f.source = None;
+                }
+                continue;
+            }
+
+            // That song is fully decoded; line up the next one.
+            let last = f.segments.back().map(|s| s.item.uid);
+            let next = last.and_then(|u| self.queue.after(u)).cloned();
+            let opened = match &next {
+                Some(item) if broken < 50 => self.open(item, 0.0).map(|s| (s, item.clone())),
+                _ => None,
+            };
+            let f = self.feed.as_mut().unwrap();
+            match (opened, next) {
+                (Some((source, item)), _) => {
+                    f.source = Some(source);
+                    f.segments.push_back(Segment { start: f.pushed, item, offset: 0.0, counted: false });
+                }
+                (None, Some(item)) if broken < 50 && Some(item.uid) != last => {
+                    broken += 1;
+                    self.queue.remove(item.uid);
+                }
+                _ => {
+                    if let Some(mut r) = f.resampler.take() {
+                        r.finish(&mut f.spill);
+                    }
+                    f.done = true;
+                    // Loop once more to push the tail; `done` then stops us.
+                    f.spilled = 0;
+                    let n = f.spill.len().min(f.samples.slots()) & !1;
+                    if let Ok(chunk) = f.samples.write_chunk_uninit(n) {
+                        chunk.fill_from_iter(f.spill[..n].iter().copied());
+                    }
+                    f.spilled = n;
+                    f.pushed += n as u64 / 2;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Catch up with what the listener hears: song changes, play counts, the end.
+    fn follow(&mut self) {
+        let Some(f) = &mut self.feed else { return };
+        let heard = f.heard.load(Acquire);
+        let mut moved = false;
+        while f.segments.len() > 1 && heard >= f.segments[1].start {
+            f.segments.pop_front();
+            moved = true;
+        }
+        let ended = f.done && heard >= f.pushed && f.spilled == f.spill.len();
+        let Some(s) = f.segments.front_mut() else { return };
+        let uid = s.item.uid;
+        let secs = heard.saturating_sub(s.start) as f64 / RATE as f64;
+        let length = self.paths.read().unwrap().get(&s.item.id).map_or(0.0, |p| p.1);
+        if !s.counted && (secs > 30.0 || (length > 0.0 && secs > length / 2.0)) {
+            s.counted = true;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let mut plays = self.plays.lock().unwrap();
+            let p = plays.entry(s.item.id.clone()).or_default();
+            p.count += 1;
+            p.last = now.map_or(0, |d| d.as_secs());
+            self.dirty = true;
+        }
+        if moved {
+            if let Some(i) = self.queue.index_of(uid) {
+                self.queue.pos = i;
+            }
+            self.changed();
+        }
+        if ended && self.playing {
+            self.finish();
+            self.changed();
+        }
+    }
+
+    /// Out of songs: stop, ready to start the queue over.
+    fn finish(&mut self) {
+        self.set_playing(false);
+        self.queue.pos = 0;
+        self.cue(0.0);
+    }
+
+    fn changed(&mut self) {
+        let current = self.queue.current();
+        let snap = Snapshot {
+            playing: self.playing,
+            id: current.map(|i| i.id.clone()),
+            uid: current.map(|i| i.uid),
+            position: self.position(),
+            duration: self.duration(),
+            volume: self.volume,
+            shuffle: self.queue.shuffle,
+            repeat: self.queue.repeat,
+            queue: self.queue.items.clone(),
+            index: self.queue.pos,
+        };
+        *self.snapshot.lock().unwrap() = snap.clone();
+        (self.on_event)(Event::Changed(snap));
+        self.dirty = true;
+    }
+
+    fn save(&mut self) {
+        self.dirty = false;
+        let session = Session {
+            queue: self.queue.clone(),
+            position: self.position(),
+            volume: Some(self.volume),
+            plays: self.plays.lock().unwrap().clone(),
+        };
+        crate::store::save(&self.session_file, &session);
+    }
+}

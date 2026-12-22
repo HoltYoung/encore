@@ -1,0 +1,35 @@
+[package]
+name = "encore"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.18.2"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+lofty = "0.26.0"
+mpris-server = "0.11.0"
+notify = "9.0.1"
+rtrb = "0.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+symphonia = { version = "0.6.1", features = ["all"] }
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1.55.0", features = ["rt", "macros", "sync", "time"] }
+unicode-normalization = "0.1.26"
+ureq = { version = "3", features = ["json"] }
+walkdir = "3.1.1"
+
+[build-dependencies]
+tauri-build = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 1
+debug = false
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Encore
+GenericName=Music Player
+Comment=Play your music library
+Exec=encore
+Icon=encore
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;songs;player;
+StartupWMClass=encore
