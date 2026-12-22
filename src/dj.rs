@@ -31,6 +31,8 @@ use crate::taste::{self, DAY, Evidence, Known, Liked, Listen, Pick};
 
 /// Fetch this many songs ahead at once.
 const AT_ONCE: usize = 4;
+/// And have this many more waiting in other people's lines.
+const IN_LINE: usize = 8;
 /// Leave the disk at least this much room.
 const DISK_FLOOR: u64 = 4_000_000_000;
 /// Songs in a weekly mix. A few more are chosen, since some turn out not to be
@@ -72,6 +74,8 @@ pub enum Wish {
     Keep { id: String },
     /// Never again.
     Ban { key: String },
+    /// Stop waiting for a song Play asked for.
+    Stop { key: String },
     Vibe { text: String },
     Set { settings: Settings },
     /// Delete every fetched song that is not playing.
@@ -198,6 +202,8 @@ pub struct Discover {
     people: HashMap<String, u64>,
     /// Songs on their way because Play was pressed.
     coming: Vec<String>,
+    /// Those of them that start playing on arrival.
+    first: Vec<String>,
     getting: usize,
     bytes: u64,
     settings: Settings,
@@ -741,6 +747,14 @@ impl Booth {
             Wish::Station { id } => self.station(id),
             Wish::Keep { id } => self.keep(&id),
             Wish::Ban { key } => self.ban(&key),
+            Wish::Stop { key } => {
+                self.waiting.first.retain(|k| *k != key);
+                self.waiting.join.retain(|k| *k != key);
+                if self.waiting.first.is_empty() && self.snap.id.is_none() {
+                    // Nothing was playing, so the songs after it have nothing to follow.
+                    self.waiting.join.clear();
+                }
+            }
             Wish::Vibe { text } => {
                 let text: String = text.trim().chars().take(200).collect();
                 if text.is_empty() {
@@ -818,8 +832,6 @@ impl Booth {
             // The chosen song is still out there. Nothing stops until it is here.
             let first = chosen.map_or_else(|| missing.clone(), |k| vec![k]);
             let join = songs.iter().map(|p| p.song.key.clone()).filter(|k| !first.contains(k) || first.len() > 1).collect();
-            let title = songs.first().map(|p| p.song.title.clone()).unwrap_or_default();
-            (self.s.toast)(if first.len() == 1 { format!("Getting “{title}”. It plays as soon as it’s here.") } else { "Getting these. They play as they arrive.".into() });
             self.waiting = Awaited { first, join };
         }
     }
@@ -1224,15 +1236,16 @@ impl Booth {
                 out.extend(others.take(8).map(|s| Pick { song: s.clone(), why: why.clone(), score: 0.5, familiar: false }).take(4 - near.min(4)));
             }
         }
-        // The first songs of each list, then the rest, so every list starts at once.
+        // In turn from the top of each list, the way they are shown.
         let mix = self.m.mixes.last().map_or(&[][..], |m| &m.songs);
         let news: Vec<Pick> = (self.m.releases.iter().take(4))
             .flat_map(|r| r.songs.iter().take(2).map(|s| Pick { song: s.clone(), why: format!("New from {}", r.album.artist), score: 0.5, familiar: true }))
             .collect();
-        let vibe = &self.vibe.songs;
-        out.extend(mix.iter().take(6).chain(vibe.iter().take(6)).chain(self.m.picks.iter().take(6)).cloned());
-        out.extend(news);
-        out.extend(mix.iter().skip(6).chain(self.m.picks.iter().skip(6).take(9)).cloned());
+        out.extend(self.vibe.songs.iter().take(6).cloned());
+        let picks = self.gettable(&self.m.picks, 15);
+        for n in 0..MIX {
+            out.extend([picks.get(n), mix.get(n), news.get(n)].into_iter().flatten().cloned());
+        }
         let mut seen = HashSet::new();
         out.retain(|p| {
             seen.insert(p.song.key.clone())
@@ -1270,7 +1283,10 @@ impl Booth {
                 busy += 1;
             }
         }
-        if !self.m.settings.ahead || busy >= AT_ONCE {
+        // Someone else's line can take minutes, so it does not hold up the rest.
+        let in_line = self.jobs.values().filter(|(s, quiet)| *quiet && *s == State::Waiting).count();
+        let most = AT_ONCE + in_line.min(IN_LINE);
+        if !self.m.settings.ahead || busy >= most {
             return;
         }
         if self.room_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
@@ -1293,7 +1309,7 @@ impl Booth {
         }
         self.next_look = Some(Instant::now() + Duration::from_secs(3));
         for p in self.wanted() {
-            if busy >= AT_ONCE {
+            if busy >= most {
                 break;
             }
             if !self.have_or_busy(&p.song.key, true) {
@@ -1578,6 +1594,7 @@ impl Booth {
             ready,
             people,
             coming: self.waiting.first.iter().chain(&self.waiting.join).cloned().collect(),
+            first: self.waiting.first.clone(),
             getting: self.jobs.values().filter(|(s, q)| *q && !matches!(s, State::Done | State::Failed)).count(),
             bytes: self.m.met.values().filter(|m| !m.file.is_empty()).map(|m| m.bytes).sum(),
             settings: self.m.settings.clone(),

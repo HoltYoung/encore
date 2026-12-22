@@ -162,10 +162,22 @@ h1.next { margin-top: 40px; }
 .get, .ring { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; flex: none; font-size: 15px; color: var(--accent); background: var(--field); }
 .get:hover { background: var(--accent); color: var(--on); } .get.ready { background: none; }  .get.ready:hover { background: var(--accent); }
 .ring { background: radial-gradient(closest-side, var(--bg) 82%, transparent 84%), conic-gradient(var(--accent) var(--part), var(--press) 0); font-size: 11px; color: var(--dim); }
-.ring.wait { background: radial-gradient(closest-side, var(--bg) 82%, transparent 84%), conic-gradient(var(--accent) 25%, var(--press) 0); }
+.ring.wait { background: radial-gradient(closest-side, var(--bg) 82%, transparent 84%), conic-gradient(var(--press) 0 0); }
 .says i { display: block; height: 4px; border-radius: 4px; background: var(--press); overflow: hidden; margin-top: 5px; } .says u { display: block; height: 100%; background: var(--accent); border-radius: 4px; transition: width .3s; } .says { min-width: 0; } .says span { display: block; }
 .badge { margin-left: auto; font-style: normal; font-size: 11px; font-weight: 600; min-width: 18px; padding: 1px 5px; text-align: center; border-radius: 9px; background: var(--accent); color: var(--on); }
-.notice { background: var(--field); border-radius: 10px; padding: 11px 14px; margin-bottom: 20px; max-width: 640px; line-height: 1.5; }
+.notice { display: flex; align-items: center; gap: 16px; background: var(--field); border-radius: 10px; padding: 11px 14px; margin-bottom: 20px; max-width: 760px; line-height: 1.5; } .notice span { flex: 1; } .notice .pill { flex: none; }
+
+/* Songs on their way */
+.here { display: inline-flex; align-items: center; gap: 3px; } .here svg { font-size: 13px; color: var(--accent); }
+.fetching:empty { display: none; } .fetching { margin: -4px 0 14px; font-size: 12px; } .fetching button { display: flex; align-items: center; gap: 10px; max-width: 100%; font-variant-numeric: tabular-nums; } .fetching button:hover { color: var(--accent); }
+.fetching button > i { width: 90px; flex: none; } .fetching button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fetching i, #getting .text i { display: block; height: 4px; border-radius: 4px; background: var(--press); overflow: hidden; } .fetching u, #getting u { display: block; height: 100%; border-radius: 4px; background: var(--accent); transition: width .3s; }
+.card .mark { position: absolute; top: 8px; right: 8px; z-index: 1; display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 5px; border-radius: 11px; background: rgba(30,30,34,.78); color: #fff; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; } .card .mark svg { font-size: 12px; } .card .mark.on { padding-right: 8px; }
+.mark .ring { width: 13px; height: 13px; background: radial-gradient(closest-side, #1e1e22 58%, transparent 62%), conic-gradient(var(--accent) var(--part, 0%), rgba(255,255,255,.3) 0); }
+#getting { position: absolute; bottom: 90px; left: calc(50% + 114px); transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 11px; width: min(400px, calc(100% - 290px)); padding: 7px 10px 7px 8px; border-radius: 14px; background: var(--menu); box-shadow: var(--lift), 0 0 0 1px var(--line); } #getting[hidden] { display: none; }
+#getting .text { flex: 1; min-width: 0; } #getting :is(.thumb, .pill, .stop) { flex: none; } #getting .thumb { width: 38px; height: 38px; border-radius: 6px; background: var(--field) center/cover; display: grid; place-items: center; color: var(--faint); } #getting :is(b, .sub) { display: block; } #getting b { font-weight: 600; font-size: 12.5px; } #getting .sub { font-size: 11.5px; font-variant-numeric: tabular-nums; } #getting .text i { margin-top: 5px; }
+#getting .stop { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--dim); font-size: 13px; } #getting .stop:hover { background: var(--hover); color: var(--text); } #getting .pill { min-width: 0; height: 28px; }
+.getting #toast { bottom: 156px; }
 .tally { margin: -6px 0 10px; }
 .more-out-there { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-top: 30px; padding: 16px 0; border-top: 1px solid var(--line); } .more-out-there :is(b, span) { display: block; } .more-out-there b { font-weight: 600; } .more-out-there .pill { flex: none; }
 
@@ -229,6 +241,7 @@ input[type=range]:hover::-webkit-slider-thumb, input[type=range]:active::-webkit
 .q:hover { background: var(--hover); } .q b { font-weight: 500; display: block; } .q .sub { font-size: 12px; }
 .q .thumb { width: 38px; height: 38px; border-radius: 5px; background: var(--field) center/cover; display: grid; place-items: center; color: var(--faint); }
 .q button { opacity: 0; font-size: 14px; color: var(--dim); height: 24px; display: grid; place-items: center; } .q:hover button { opacity: 1; }
+.soon { display: grid; grid-template-columns: 38px minmax(0,1fr) auto; gap: 10px; align-items: center; padding: 5px 6px; } .soon :is(b, .sub.cut) { display: block; } .soon b { font-weight: 500; } .soon .sub { font-size: 12px; } .soon .thumb { width: 38px; height: 38px; border-radius: 5px; background: var(--field) center/cover; display: grid; place-items: center; color: var(--faint); }
 .q.over::before { content: ""; position: absolute; inset: -1px 4px auto; height: 2px; background: var(--accent); }
 .words p { font-weight: 700; line-height: 1.28; border-radius: 8px; transition: opacity .3s, transform .35s cubic-bezier(.3,.8,.3,1); transform-origin: left; overflow-wrap: anywhere; }
 .words.synced p { opacity: .34; } .words.synced p:hover { opacity: .65; } .words.synced p.cur { opacity: 1; }

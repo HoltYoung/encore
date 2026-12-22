@@ -23,6 +23,7 @@
 - **Picks that fit you**, each with its reason. Encore looks at what you play, replay, favourite and skip,
   and at which artists several of your favourites have in common. A few long shots keep it interesting.
 - **No waiting.** Suggested songs are fetched before you press play, slowly and behind your own downloads.
+  Covers and lists show which are ready and how far along the rest are; Downloads shows every one of them.
 - **It cleans up after itself.** Fetched songs live in a temporary space (2 GB unless you change it). Skipped ones
   go after a few hours, played ones after three days, unplayed ones after two weeks. Favourite a song,
   add it to a playlist or play it three times and it moves to your library for good.
@@ -54,7 +55,7 @@ Your listening history never leaves your computer.
 
 Linux, with Nicotine+ installed (Flatpak or regular package) and signed in once. Encore adds a small
 plugin to Nicotine+ and uses its existing login. If Nicotine+ is closed, Encore opens it
-in the background when needed. If it was already open the first time, quit it once with Ctrl+Q.
+in the background when needed. If it was already open the first time, press **Restart Nicotine+** in Encore once.
 
 Windows and macOS are not supported yet.
 

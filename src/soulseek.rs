@@ -18,6 +18,8 @@ use crate::matching::{File, Group, Want, fold, group, score, squash, plain_title
 
 const APP: &str = "org.nicotine_plus.Nicotine";
 const PLUGIN: &str = "encore_bridge";
+/// Nicotine+'s command line: a Python script, in or out of its sandbox.
+const RUNNING: &str = r"^[^ ]*python[0-9.]*( -[^ ]+)* [^ ]*/nicotine( |$)";
 
 /// Soulseek bans accounts that search too fast; stay well inside its limit.
 const SEARCHES: usize = 28;
@@ -60,6 +62,8 @@ pub enum Ask {
     Cancel { job: u64 },
     Retry { job: u64 },
     ClearDone,
+    /// Quit a Nicotine+ that runs without our plugin; it opens again with it.
+    Restart,
 }
 
 enum Msg {
@@ -226,6 +230,8 @@ struct Desk {
     /// Nicotine+ was already opened once just to fetch ahead. If it was closed
     /// since, that was on purpose.
     opened_quietly: bool,
+    /// Encore asked it to quit and has yet to open it again.
+    reopen: bool,
 }
 
 impl Desk {
@@ -249,6 +255,7 @@ impl Desk {
             jobs_dirty: false,
             outdated: false,
             opened_quietly: false,
+            reopen: false,
         }
     }
 
@@ -285,7 +292,7 @@ impl Desk {
         match m {
             Msg::Up(stream) => {
                 self.out = Some(stream);
-                self.launched = None;
+                (self.launched, self.reopen) = (None, false);
             }
             Msg::Down => {
                 self.out = None;
@@ -380,6 +387,14 @@ impl Desk {
                     }
                     self.jobs.push(job);
                     self.jobs_dirty = true;
+                }
+            }
+            Ask::Restart => {
+                if self.link == Link::Restart {
+                    (self.reopen, self.launched) = (true, None);
+                    if let Err(e) = self.nicotine.quit() {
+                        eprintln!("Nicotine+: {e}");
+                    }
                 }
             }
             Ask::ClearDone => {
@@ -542,7 +557,8 @@ impl Desk {
     }
 
     fn working(&self) -> bool {
-        self.jobs.iter().any(|j| !matches!(j.state, State::Done | State::Failed)) || self.digging(Instant::now())
+        // One that Encore closed is opened again even if nothing needs it.
+        self.reopen || self.jobs.iter().any(|j| !matches!(j.state, State::Done | State::Failed)) || self.digging(Instant::now())
     }
 
     fn digging(&self, now: Instant) -> bool {
@@ -553,14 +569,15 @@ impl Desk {
     fn keep_link(&mut self, now: Instant) {
         // Fetching ahead may open Nicotine+ once, but not keep reopening it.
         let asked = self.digging(now) || self.jobs.iter().any(|j| !j.quiet && !matches!(j.state, State::Done | State::Failed));
-        let may_open = asked || !self.opened_quietly || self.link == Link::Restart;
+        let may_open = asked || self.reopen || !self.opened_quietly || self.link == Link::Restart;
         let link = match (&self.out, self.online) {
             (Some(_), _) if self.outdated => Link::Restart,
             (Some(_), true) => Link::Online,
             (Some(_), false) => Link::Offline,
             _ if !self.working() || !may_open => Link::Idle,
             _ if self.launched.is_some_and(|l| now - l < Duration::from_secs(30)) => Link::Starting,
-            _ if self.checked.is_some_and(|c| now - c < Duration::from_secs(2)) => self.link,
+            // Look often after asking it to quit, before anything else opens it again.
+            _ if self.checked.is_some_and(|c| now - c < Duration::from_millis(if self.reopen { 400 } else { 2000 })) => self.link,
             _ => {
                 self.checked = Some(now);
                 self.opened_quietly = true;
@@ -865,6 +882,13 @@ impl Nicotine {
         }
         let out = Command::new("flatpak").args(["ps", "--columns=application"]).output().map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == APP))
+    }
+
+    /// Ask it to quit the way its own Quit does, saving its settings and transfers.
+    fn quit(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self")?.uid().to_string();
+        Command::new("pkill").args(["-TERM", "-U", &me, "-f", RUNNING]).status().map(drop)
     }
 
     fn install_plugin(&self) -> std::io::Result<()> {

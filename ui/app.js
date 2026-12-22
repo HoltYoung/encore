@@ -89,7 +89,7 @@ async function loadLibrary() {
 // The catalogue knows what songs exist; Soulseek, through Nicotine+, has the files.
 
 let owned = new Map();                    // song key -> library id
-let discover = { mix: [], earlier: [], picks: [], because: [], releases: [], artists: [], past: [], vibe: { songs: [] }, ready: {}, people: {}, coming: [], settings: {}, taste: [], note: "", bytes: 0, getting: 0 };
+let discover = { mix: [], earlier: [], picks: [], because: [], releases: [], artists: [], past: [], vibe: { songs: [] }, ready: {}, people: {}, coming: [], first: [], settings: {}, taste: [], note: "", bytes: 0, getting: 0 };
 let vibeText = "";
 let person = { id: null, data: null, error: "" };  // the online artist page
 const webAlbums = new Map();
@@ -105,7 +105,10 @@ const playSoon = new Set();               // keys to play the moment they arrive
 const squash = s => s.normalize("NFKD").toLowerCase().replace(/\$/g, "s").replace(/&/g, "and").replace(/[^\p{L}\p{N}]/gu, "");
 const songKey = (title, by) => `${squash(title.replace(/[([](feat|ft|with )[^)\]]*[)\]]/gi, " ").replace(/ (feat|ft)\.? .*$/i, ""))}|${squash(by)}`;
 // Songs on their way only to be played are not something to list as a download.
-const asked = () => jobs.filter(j => !j.stash || j.keep);
+const asked = () => jobs.filter(j => !j.quiet && (!j.stash || j.keep));
+const busyJob = j => !!j && !["done", "failed"].includes(j.state);
+const behind = () => jobs.filter(j => j.stash && !j.keep && busyJob(j));   // suggestions being fetched
+const stuck = () => ["restart", "restarting", "starting", "offline", "missing"].includes(link);
 const jobFor = key => jobs.find(j => j.key === key);
 const have = key => [landed.get(key), owned.get(key), discover.ready[key]].find(id => id && tracks.has(id));
 const webArt = url => /^https:\/\/cdn-images\.dzcdn\.net\/[\w\/.-]+$/.test(url ?? "") ? `background-image:url(${url})` : "";
@@ -145,21 +148,21 @@ function get(keys, then = false) {
   const mine = keys.find(have);
   if (then && mine && keys.length === 1) return play([have(mine)], 0);
   for (const k of keys) { const t = T(have(k)); if (t?.stash) { dj({ do: "keep", id: t.id }); if (keys.length === 1) return toast(`“${t.title}” is now in your library`); } }
-  const active = k => ["searching", "waiting", "downloading"].includes(jobFor(k)?.state);
+  const active = k => busyJob(jobFor(k)) && !jobFor(k).quiet && (!jobFor(k).stash || jobFor(k).keep);
   if (then) playSoon.add(keys[0]);
   const fresh = keys.filter(k => !have(k) && !active(k) && offers.has(k));
   if (!fresh.length) return;
   for (const k of fresh.filter(k => k.startsWith("found:"))) soulseek({ do: "get_found", key: k.slice(6) });
   const songs = fresh.filter(k => !k.startsWith("found:")).map(k => { const { title, artist, album, secs, art } = offers.get(k); return { key: k, title, artist, album, secs, art }; });
   if (songs.length) soulseek({ do: "get", songs });
-  const one = offers.get(fresh[0]).title;
-  toast(fresh.length > 1 ? `Getting ${plural(fresh.length, "song")}` : then ? `Getting “${one}”. It plays as soon as it’s here.` : `Getting “${one}”`);
+  if (then) paintGetting();
+  else toast(fresh.length > 1 ? `Getting ${plural(fresh.length, "song")}` : `Getting “${offers.get(fresh[0]).title}”`);
 }
 
 async function onJobs(next) {
-  jobs = next.filter(j => !j.quiet);
-  for (const j of jobs) if (j.file && !landed.has(j.key)) landed.set(j.key, await invoke("track_at", { file: j.file }));
-  for (const j of jobs) if (j.state === "failed" && playSoon.delete(j.key)) toast(`Couldn’t get “${j.title}”`);
+  jobs = next;
+  for (const j of jobs) if (j.file && !j.quiet && !landed.has(j.key)) landed.set(j.key, await invoke("track_at", { file: j.file }));
+  for (const j of jobs) if (j.state === "failed" && !j.quiet && playSoon.delete(j.key)) toast(`Couldn’t get “${j.title}”`);
   playArrivals(); paintJobs();
 }
 function playArrivals() {
@@ -179,17 +182,53 @@ function onDiscover(next) {
   discover = next;
   for (const p of [next.mix, next.picks, next.past, next.vibe.songs, ...next.earlier, ...next.because.map(b => b.songs), ...next.releases.map(r => r.songs)].flat()) if (!offers.has(p.key)) offers.set(p.key, p);
   for (const r of next.releases) webAlbums.set(r.album.id, r.album);
-  if (!same && DJ_VIEWS.includes(route.view)) render(true); else paintJobs();
+  if (!same && DJ_VIEWS.includes(route.view)) render(true);
+  paintJobs();
 }
 /// Progress changes several times a second, so only the parts showing it are redrawn.
 function paintJobs() {
-  for (const el of $$("[data-slot]", page)) { const h = put(slot(el.dataset.slot)); if (el.drawn !== h) { el.drawn = h; el.innerHTML = h; } }
-  paintBadge();
+  const paint = (el, h) => { h = put(h); if (el.drawn !== h) { el.drawn = h; el.innerHTML = h; } };
+  for (const el of $$("[data-slot]")) paint(el, slot(el.dataset.slot));
+  for (const el of $$("[data-mark]", page)) paint(el, mark(el.dataset.mark));
+  for (const el of $$("[data-fetching]", page)) paint(el, fetching());
+  paintBadge(); paintGetting();
   if (route.view === "downloads") {
-    const ids = asked().map(j => j.id).join();
-    if ($(".jobs", page)?.dataset.ids !== ids) return render(true);
-    for (const j of asked()) { const el = $(`[data-job="${j.id}"]`, page), h = put(jobBody(j)); if (el && el.drawn !== h) { el.drawn = h; el.innerHTML = h; } }
+    if ($("[data-ids]", page)?.dataset.ids !== jobIds()) return render(true);
+    for (const j of [...asked(), ...behind()]) { const el = $(`[data-job="${j.id}"]`, page), h = put(jobBody(j)); if (el && el.drawn !== h) { el.drawn = h; el.innerHTML = h; } }
   }
+}
+
+const jobIds = () => [...asked(), ...behind()].map(j => `${j.id}${j.quiet ? "q" : ""}`).join();
+const percent = j => j.size ? Math.min(99, Math.floor(j.done / j.size * 100)) : 0;
+const step = j => stuck() ? "Waiting for Nicotine+" : !j || j.state === "searching" ? "Finding the best copy" : j.state === "waiting" ? j.note || "Asking for it" : j.state === "done" ? "Finishing" : `${percent(j)}%`;
+/// How far fetching ahead has come, in a line.
+function fetching() {
+  if (stuck() || !discover.settings.ahead) return "";
+  const all = new Set([...discover.picks, ...discover.mix].map(p => p.key)), ready = [...all].filter(have).length;
+  const now = behind().filter(j => j.state !== "waiting").sort((a, b) => percent(b) - percent(a)), one = now[0];
+  if (!all.size || (!one && !ready)) return "";
+  return html`<button data-go="downloads" title="Show in Downloads"><i><u style="width:${ready / all.size * 100}%"></u></i><span>${ready} of ${all.size} ready to play${one && html`<span class="sub"> · Getting “${one.title}”${one.state === "downloading" ? ` ${percent(one)}%` : ""}${now.length > 1 && ` and ${now.length - 1} more`}</span>`}</span></button>`;
+}
+/// On a cover: ready, or how much of it is here.
+function mark(key) {
+  const j = jobFor(key);
+  if (have(key)) return html`<span class="mark" title="Ready to play">${icon("check")}</span>`;
+  if (!busyJob(j) || stuck()) return "";
+  return html`<span class="mark on">${j.state === "downloading" ? html`<i class="ring" style="--part:${percent(j)}%"></i>${percent(j)}%` : html`<i class="ring wait"></i>${j.state === "waiting" ? "In line" : "Finding"}`}</span>`;
+}
+/// The song Play is waiting for, above the player.
+function paintGetting() {
+  const el = $("#getting"), keys = [...discover.first, ...playSoon].filter(k => !have(k));
+  const key = keys.sort((a, b) => percent(jobFor(b) ?? {}) - percent(jobFor(a) ?? {}))[0], s = offers.get(key), j = jobFor(key);
+  el.hidden = !s; $("#window").classList.toggle("getting", !!s);
+  if (!s) { el.drawn = ""; return; }
+  const moving = !stuck() && j?.state === "downloading";
+  const says = { restart: "Nicotine+ has to restart first", restarting: "Restarting Nicotine+…", starting: "Opening Nicotine+…", offline: "Nicotine+ isn’t signed in", missing: "Nicotine+ isn’t set up" }[link]
+    ?? (moving ? `${percent(j)}% of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}` : step(j));
+  const h = put(html`<div class="thumb" style="${thumb(s)}">${!thumb(s) && icon("song")}</div><div class="text"><b class="cut">${s.title}</b><span class="sub cut">${says}</span><i class="${moving ? "" : "wait"}"><u style="width:${moving ? percent(j) : 0}%"></u></i></div>
+    ${link === "restart" && html`<button class="pill" data-act="restart">Restart</button>`}<button class="stop" data-act="web-stop" title="Stop">${icon("x")}</button>`);
+  el.dataset.key = key;
+  if (el.drawn !== h) { el.drawn = h; el.innerHTML = h; }
 }
 
 // ---- Data ------
@@ -244,14 +283,15 @@ function drawLong(fresh) {
 /// The button at the end of an online song: get it, watch it arrive, play it.
 function slot(key) {
   const j = jobFor(key), mineNow = T(have(key));
-  if (mineNow?.stash) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("plus")}</button>`;
+  if (mineNow?.stash) return html`<span class="here">${icon("check")}Ready</span><button class="get" data-act="web-get" title="Add to Library">${icon("plus")}</button>`;
   if (mineNow) return html`<button class="get ready" data-act="web-play" title="In your library. Play">${icon("play")}</button>`;
+  if (j?.quiet && (stuck() || !busyJob(j))) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("get")}</button>`;
+  if (j && busyJob(j) && stuck()) return html`<span>Waiting</span><button class="ring wait" data-act="web-stop" title="Stop">${icon("x")}</button>`;
   if (!j && discover.coming.includes(key)) return html`<span>Up next</span><button class="ring wait" title="On its way">${icon("get")}</button>`;
   if (!j) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("get")}</button>`;
   if (j.state === "failed") return html`<span title="${j.note}">Not found</span><button class="get" data-act="web-get" title="${j.note}. Try again">${icon("again")}</button>`;
   if (j.state === "done") return html`<span>Finishing</span>`;
-  const part = j.size ? j.done / j.size : 0;
-  return html`<span>${j.state === "searching" ? "Finding" : j.state === "waiting" ? j.note || "Asking" : `${Math.floor(part * 100)}%`}</span><button class="ring ${j.state === "downloading" ? "" : "wait"}" style="--part:${part * 100}%" data-act="web-stop" title="Stop">${icon("x")}</button>`;
+  return html`<span>${j.state === "searching" ? "Finding" : j.state === "waiting" ? j.note || "Asking" : `${percent(j)}%`}</span><button class="ring ${j.state === "downloading" ? "" : "wait"}" style="--part:${percent(j)}%" ${j.quiet ? html`data-act="web-get" title="Being fetched ahead. Add to Library"` : html`data-act="web-stop" title="Stop"`}>${icon(j.quiet ? "get" : "x")}</button>`;
 }
 /// `from` and `i` say which suggested list the song is in, if any.
 const webRow = (s, n, from, i) => html`<div class="web ${snap.id && have(s.key) === snap.id ? "on" : ""}" data-key="${s.key}" data-menu="web" ${from ? html`data-from="${from}" data-i="${i}"` : ""}>
@@ -261,28 +301,30 @@ const webRow = (s, n, from, i) => html`<div class="web ${snap.id && have(s.key) 
 const thumb = s => webArt(s.art) || artUrl(T(have(s.key)));
 const pickRows = (from, songs = group(from), numbered) => html`<div class="webs ${numbered ? "numbered" : ""}">${songs.map((p, i) => webRow({ ...p, extra: numbered ? "" : p.why }, numbered && i + 1, from, i))}</div>`;
 const songCard = (p, i, from) => html`<div class="card" data-key="${p.key}" data-menu="web" data-from="${from}" data-i="${i}"><div class="art" data-act="web-play" style="${thumb(p)}">${!thumb(p) && icon("song")}
-  <button class="play" aria-label="Play ${p.title}">${icon("play")}</button></div><b class="cut">${p.title}</b>${p.artist_id ? html`<a class="cut" data-go="webartist" data-arg="${p.artist_id}">${p.artist}</a>` : html`<span class="cut">${p.artist}</span>`}</div>`;
+  <button class="play" aria-label="Play ${p.title}">${icon("play")}</button><div data-mark="${p.key}">${mark(p.key)}</div></div><b class="cut">${p.title}</b>${p.artist_id ? html`<a class="cut" data-go="webartist" data-arg="${p.artist_id}">${p.artist}</a>` : html`<span class="cut">${p.artist}</span>`}</div>`;
 const personCard = (a, why) => html`<div class="card artist" data-go="webartist" data-arg="${a.id}"><div class="art round" style="${webArt(a.art)}">${!webArt(a.art) && icon("artist")}</div><b class="cut">${a.name}</b>${why && html`<span class="cut" title="${why}">${why.replace("Because you play ", "Near ")}</span>`}</div>`;
 const mosaic = songs => { const arts = [...new Set(songs.map(s => webArt(s.art)).filter(Boolean))].slice(0, 4); return html`<div class="mosaic ${arts.length < 4 ? "one" : ""}">${arts.length ? (arts.length < 4 ? arts.slice(0, 1) : arts).map(a => html`<i style="${a}"></i>`) : icon("spark")}</div>`; };
 const webCard = a => html`<div class="card" data-go="webalbum" data-arg="${a.id}"><div class="art" style="${webArt(a.art)}">${!webArt(a.art) && icon("album")}</div><b class="cut">${a.title}</b><span class="cut">${a.artist}</span></div>`;
 
 const LINK_NEWS = {
   starting: "Opening Nicotine+ in the background…",
-  restart: "Nicotine+ needs one restart to work with Encore. Go to its window and press Ctrl+Q to quit it. Encore opens it again by itself and carries on.",
+  restart: "Nothing can download yet: Nicotine+ was open before Encore was added to it, and has to restart once. It comes back in the background and carries on with its own downloads.",
+  restarting: "Restarting Nicotine+…",
   offline: "Nicotine+ is open but not connected. Open its window and check that you’re signed in.",
   missing: "Encore gets songs through Nicotine+, which isn’t set up on this computer. Install it from nicotine-plus.org, open it once to choose a username, then try again.",
 };
-const linkNews = () => LINK_NEWS[link] && html`<p class="notice" role="status">${LINK_NEWS[link]}</p>`;
+const linkNews = () => LINK_NEWS[link] && html`<div class="notice" role="status"><span>${LINK_NEWS[link]}</span>${link === "restart" && html`<button class="pill" data-act="restart">Restart Nicotine+</button>`}</div>`;
+const fetchLine = () => html`<div class="fetching" data-fetching>${fetching()}</div>`;
 
 const megabytes = n => `${(n / 1e6).toFixed(1)} MB`;
 function jobBody(j) {
   const busy = !["done", "failed"].includes(j.state), ready = have(j.key);
-  const says = { searching: "Finding the best copy", waiting: j.note || "Asking for it", downloading: `${megabytes(j.done)} of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}`, done: "Ready to play", failed: j.note }[j.state];
+  const says = { searching: "Finding the best copy", waiting: j.note || "Asking for it", downloading: `${megabytes(j.done)} of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}`, done: "Ready to play", failed: j.note }[busy && stuck() ? "" : j.state] ?? "Waiting for Nicotine+";
   return html`<div class="thumb" style="${webArt(j.art)}">${!webArt(j.art) && icon("song")}</div>
     <div class="name"><b class="cut">${j.title}</b><span class="sub cut">${j.artist}</span></div>
     <div class="says sub"><span class="cut">${says}</span>${busy && html`<i class="${j.state === "downloading" ? "" : "wait"}"><u style="width:${j.size ? j.done / j.size * 100 : 0}%"></u></i>`}</div>
     <span class="sub">${j.label}</span>
-    <div class="slot">${ready && html`<button class="get ready" data-act="web-play" title="Play">${icon("play")}</button>`}${j.state === "failed" && html`<button class="get" data-act="job-retry" title="Try again">${icon("again")}</button>`}${busy && html`<button class="get" data-act="web-stop" title="Stop">${icon("x")}</button>`}</div>`;
+    <div class="slot">${j.quiet && busy && html`<button class="get" data-act="web-get" title="Add to Library">${icon("plus")}</button>`}${ready && html`<button class="get ready" data-act="web-play" title="Play">${icon("play")}</button>`}${j.state === "failed" && html`<button class="get" data-act="job-retry" title="Try again">${icon("again")}</button>`}${busy && !j.quiet && html`<button class="get" data-act="web-stop" title="Stop">${icon("x")}</button>`}</div>`;
 }
 
 const playButtons = html`<button class="pill" data-act="play-all">${icon("play")}Play</button><button class="pill soft" data-act="shuffle-all">${icon("shuffle")}Shuffle</button>`;
@@ -302,9 +344,9 @@ const pages = {
     for (const [id] of recent) { const a = T(id).album_id; if (!seen.has(a) && albums.has(a)) { seen.add(a); heard.push(albums.get(a)); } }
     const top = [...recent].sort((a, b) => b[1].count - a[1].count).slice(0, 10).map(([id]) => T(id));
     const added = [...albums.values()].sort((a, b) => b.added - a.added).slice(0, 20);
-    return html`<h1>Home</h1>
+    return html`<h1>Home</h1>${["restart", "restarting"].includes(link) && linkNews()}
       ${heard.length > 0 && html`<h2>Recently Played</h2><div class="shelf">${heard.slice(0, 20).map(albumCard)}</div>`}
-      ${discover.picks.length > 0 && html`<h2><button data-go="discover">Picked for You${icon("go")}</button></h2><div class="shelf">${discover.picks.map((p, i) => songCard(p, i, "picks"))}</div>`}
+      ${discover.picks.length > 0 && html`<h2><button data-go="discover">Picked for You${icon("go")}</button></h2>${fetchLine()}<div class="shelf">${discover.picks.map((p, i) => songCard(p, i, "picks"))}</div>`}
       <h2>Recently Added</h2><div class="shelf">${added.map(albumCard)}</div>
       ${artists.size > 1 && html`<h2>Artists</h2><div class="shelf">${[...artists.values()].sort((a, b) => b.tracks.length - a.tracks.length).slice(0, 20).map(artistCard)}</div>`}
       ${top.length > 3 && html`<h2>Most Played</h2>${rows(top, true)}`}`;
@@ -322,7 +364,7 @@ const pages = {
         ${d.mix.length > 0 && html`<button class="tile" data-go="mix">${mosaic(d.mix)}<span><b>Your Weekly Mix</b><span class="sub">${plural(d.mix.length, "song")} you haven’t heard. A new one every Monday.</span></span></button>`}
       </div>
       ${d.note && html`<p class="sub">${d.note}</p>`}
-      ${next && html`<div class="top"><h2>Picked for You</h2><button class="all" data-act="play-group" data-from="picks">Play all</button></div>${pickRows("picks")}`}
+      ${next && html`<div class="top"><h2>Picked for You</h2><button class="all" data-act="play-group" data-from="picks">Play all</button></div>${fetchLine()}${pickRows("picks")}`}
       ${d.releases.length > 0 && html`<h2>New Releases</h2><div class="shelf">${d.releases.map(r => webCard(r.album))}</div>`}
       ${d.because.map((b, n) => html`<h2>Because You Play ${b.name}</h2><div class="shelf">${b.songs.map((p, i) => songCard(p, i, `because:${n}`))}</div>`)}
       ${d.artists.length > 0 && html`<h2>Artists to Explore</h2><div class="shelf">${d.artists.map(a => personCard(a.artist, a.why))}</div>`}`;
@@ -439,11 +481,12 @@ const pages = {
       ${error ? html`<p class="sub">${error}</p>` : songs ? pickRows("album", songs, true) : html`<p class="sub">Loading songs…</p>`}`;
   },
   downloads() {
-    const jobs = asked();
-    if (!jobs.length) return html`${linkNews()}${empty("get", "No downloads yet", "Search for any song and press the arrow beside it.")}`;
-    const over = jobs.some(j => ["done", "failed"].includes(j.state));
+    const mine = asked(), ahead = behind(), over = mine.some(j => !busyJob(j));
+    if (!mine.length && !ahead.length) return html`${linkNews()}<div data-ids="">${empty("get", "No downloads yet", "Search for any song and press the arrow beside it.")}</div>`;
+    const jobList = all => html`<div class="jobs">${all.map(j => html`<div class="job" data-key="${j.key}" data-job="${j.id}">${jobBody(j)}</div>`)}</div>`;
     return html`<div class="top"><h1>Downloads</h1>${over && html`<button class="all" data-act="jobs-clear">Clear finished</button>`}</div>${linkNews()}
-      <div class="jobs" data-ids="${jobs.map(j => j.id).join()}">${jobs.map(j => html`<div class="job" data-key="${j.key}" data-job="${j.id}">${jobBody(j)}</div>`)}</div>`;
+      <div data-ids="${jobIds()}">${mine.length > 0 && jobList(mine)}
+      ${ahead.length > 0 && html`<h2>Getting Ready</h2><p class="sub lead">Suggested songs, fetched in the background so they start right away. They only join your library if you add them.</p>${jobList(ahead)}`}</div>`;
   },
   settings() {
     const d = discover, s = d.settings;
@@ -653,10 +696,10 @@ function renderPanel() {
     const top = body.scrollTop;
     const next = snap.queue.slice(snap.index + 1), past = snap.queue.slice(0, snap.index);
     const item = q => { const t = T(q.id); return t && html`<div class="q" data-uid="${q.uid}" data-id="${q.id}" draggable="true"><div class="thumb" style="${artUrl(t)}">${cover(t)}</div><div><b class="cut">${t.title}</b><span class="sub cut" style="display:block">${t.artist}</span></div><button data-act="unqueue" aria-label="Remove">${icon("x")}</button></div>`; };
-    const own = next.filter(q => !q.auto), auto = next.filter(q => q.auto), coming = discover.coming.map(k => offers.get(k)).filter(Boolean);
+    const own = next.filter(q => !q.auto), auto = next.filter(q => q.auto), coming = discover.coming.filter(k => !have(k)).map(k => offers.get(k)).filter(Boolean);
     show(body, html`<h3>Playing Next${own.length > 0 && html`<button data-act="clear-queue">Clear</button>`}</h3>
       ${own.length ? own.slice(0, 300).map(item) : !coming.length && html`<p class="sub" style="padding:0 6px 6px">Nothing queued.</p>`}
-      ${coming.length > 0 && html`<p class="sub" style="padding:6px">${plural(coming.length, "more song")} on the way, starting with “${coming[0].title}”.</p>`}
+      ${coming.length > 0 && html`<h3 style="margin-top:18px">On the Way</h3>${coming.slice(0, 8).map(s => html`<div class="soon" data-key="${s.key}"><div class="thumb" style="${thumb(s)}">${!thumb(s) && icon("song")}</div><div><b class="cut">${s.title}</b><span class="sub cut">${s.artist}</span></div><div class="slot sub" data-slot="${s.key}">${slot(s.key)}</div></div>`)}${coming.length > 8 && html`<p class="sub" style="padding:6px">and ${coming.length - 8} more</p>`}`}
       ${auto.length > 0 && html`<h3 style="margin-top:18px">Endless Play<button data-act="endless-off">Turn Off</button></h3>${auto.map(item)}`}
       ${past.length > 0 && html`<h3 style="margin-top:22px">Earlier</h3>${past.slice(-50).reverse().map(item)}`}`);
     body.scrollTop = top;
@@ -767,7 +810,11 @@ const acts = {
   "endless-off": () => { set({ endless: false }); toast("Endless Play is off. Turn it back on in Settings."); },
   room: b => set({ room: +b.dataset.n }),
   "stash-clear": () => dj({ do: "empty" }),
-  "web-stop": b => { const j = jobFor(b.closest("[data-key]").dataset.key); playSoon.delete(j?.key); if (j) soulseek({ do: "cancel", job: j.id }); },
+  restart: () => {
+    link = "restarting"; soulseek({ do: "restart" }); onLink();
+    setTimeout(() => { if (link === "restarting") { link = "restart"; onLink(); toast("Nicotine+ didn’t close. Quit it from its own window with Ctrl+Q."); } }, 15000);
+  },
+  "web-stop": b => { const key = b.closest("[data-key]").dataset.key, j = jobFor(key); playSoon.delete(key); if (discover.coming.includes(key)) dj({ do: "stop", key }); paintGetting(); if (j) soulseek({ do: "cancel", job: j.id }); },
   "job-retry": b => soulseek({ do: "retry", job: jobFor(b.closest("[data-key]").dataset.key).id }),
   "jobs-clear": () => soulseek({ do: "clear_done" }),
   "get-album": () => get(webAlbum.songs.map(s => s.key)),
@@ -916,7 +963,8 @@ listen("discover", e => { const old = discover.coming.join(); onDiscover(e.paylo
 listen("library", async () => { const had = shelf.length; await loadLibrary(); render(true); playArrivals(); renderNow(); tick(); if (panel) renderPanel(); if (shelf.length > had + 1 && had) toast(`${plural(shelf.length - had, "new song")} added`); });
 
 listen("jobs", e => onJobs(e.payload));
-listen("link", e => { link = e.payload; if (["search", "webalbum", "webartist", "discover", "downloads"].includes(route.view)) render(true); });
+function onLink() { if (["home", "search", "webalbum", "webartist", "discover", "downloads", "mix", "past"].includes(route.view)) render(true); paintJobs(); }
+listen("link", e => { link = e.payload; onLink(); });
 listen("found", e => { found = e.payload; if (route.view === "search") render(true); });
 
 [mine] = await Promise.all([invoke("mine"), loadLibrary()]);
@@ -927,4 +975,4 @@ onPlayer(await invoke("snapshot"));
 renderNow(); loadWords();
 try { onDiscover(await invoke("discover")); } catch (e) { console.warn("discover:", e); }
 // Downloads come last: whatever happens there, the player itself is up.
-{ const now = await invoke("online"); link = now.link ?? "idle"; found = now.found; await onJobs(now.jobs); }
+{ const now = await invoke("online"); link = now.link ?? "idle"; found = now.found; await onJobs(now.jobs); onLink(); }
