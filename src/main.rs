@@ -11,6 +11,7 @@ mod soulseek;
 mod sound;
 mod store;
 mod taste;
+mod web;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -12,6 +12,8 @@
 - **Get it with one click.** Encore looks at every copy people are sharing, skips remixes,
   slowed versions and fakes, and takes the best one that can arrive soon. If someone refuses
   or stalls, it moves on to the next person. Double-click to play as soon as it lands.
+- **YouTube and SoundCloud as a backup.** Nobody on Soulseek has it? Encore looks for the artist's own upload there, checks
+  artist, title and length, and labels it properly. Needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`sudo dnf install yt-dlp`); uses no account.
 - **Whole albums**, from one person's folder where possible.
 - **Shared-file search** for leaks and rarities: thousands of files folded into one line per song.
 - **Twelve themes**, under Settings.
@@ -60,7 +62,8 @@ in the background when needed. If it was already open the first time, press **Re
 Windows and macOS are not supported yet.
 
 Song names, artwork, previews and lengths come from Deezer's public catalogue, which receives the words you search for
-and the names of artists and songs Encore looks up for suggestions. Fetching ahead pauses on metered connections and when the disk is nearly full.
+and the names of artists and songs Encore looks up for suggestions. Songs Soulseek doesn't have are looked up on YouTube and SoundCloud;
+mind their terms and your local law. Fetching ahead pauses on metered connections and when the disk is nearly full.
 Only download and share what you have the right to.
 
 ## Using it
@@ -86,7 +89,7 @@ ffmpeg for formats it lacks), `library.rs` scans and watches the folder, `mpris.
 handles media keys, and `ui/` is the interface. `catalog.rs` looks songs up, `matching.rs` decides which shared
 file is the right song and the best copy, `soulseek.rs` runs searches and downloads, and
 `nicotine-plugin/` is the part that lives inside Nicotine+. `taste.rs` decides what you might like, `sound.rs` measures how
-songs sound, and `dj.rs` fetches ahead, keeps the queue going and cleans up.
+songs sound, `web.rs` looks beyond Soulseek, and `dj.rs` fetches ahead, keeps the queue going and cleans up.
 
 Tests: `cargo test`. Set `ENCORE_TEST_LIBRARY=/path/to/music` to also compare every
 song in that folder with ffmpeg's decoding.

@@ -8,6 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::matching::{File, Group, Want, fold, group, score, squash, plain_title, without_guests};
+
+use crate::{dj, web};
 
 const APP: &str = "org.nicotine_plus.Nicotine";
 const PLUGIN: &str = "encore_bridge";
@@ -71,6 +75,14 @@ enum Msg {
     Up(UnixStream),
     Line(Value),
     Down,
+    Web { job: u64, news: Web },
+}
+
+/// How looking beyond Soulseek goes.
+enum Web {
+    Step(web::Step),
+    Done(PathBuf),
+    Nowhere,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -103,6 +115,13 @@ pub struct Job {
     pub stash: bool,
     /// Asked for from the search page too while on its way to the stash.
     pub keep: bool,
+    /// Being looked for or fetched beyond Soulseek.
+    pub web: bool,
+    /// It was looked for there already, or is about to be.
+    #[serde(skip)]
+    web_asked: bool,
+    #[serde(skip)]
+    stop: Option<Arc<AtomicBool>>,
     /// The copy being fetched.
     #[serde(skip)]
     pub current: Option<File>,
@@ -170,9 +189,14 @@ impl Soulseek {
         let nicotine = Nicotine::new(home);
         let (socket, lines) = (nicotine.data.join("encore.sock"), tx.clone());
         std::thread::spawn(move || connect(&socket, &lines));
+        let web = web::tool(home).map(|t| (t, downloads(home), tx.clone()));
         std::thread::Builder::new()
             .name("soulseek".into())
-            .spawn(move || Desk::new(nicotine, Box::new(tell)).run(rx))
+            .spawn(move || {
+                let mut desk = Desk::new(nicotine, Box::new(tell));
+                desk.web = web;
+                desk.run(rx)
+            })
             .expect("soulseek thread");
         Self(tx)
     }
@@ -232,6 +256,8 @@ struct Desk {
     opened_quietly: bool,
     /// Encore asked it to quit and has yet to open it again.
     reopen: bool,
+    /// The tool for looking beyond Soulseek, the library, and where to report.
+    web: Option<(PathBuf, PathBuf, Sender<Msg>)>,
 }
 
 impl Desk {
@@ -256,6 +282,7 @@ impl Desk {
             outdated: false,
             opened_quietly: false,
             reopen: false,
+            web: None,
         }
     }
 
@@ -306,6 +333,82 @@ impl Desk {
             }
             Msg::Line(v) => self.heard(&v),
             Msg::Ask(ask) => self.asked(ask),
+            Msg::Web { job, news } => self.web_news(job, news),
+        }
+    }
+
+    // ---- Beyond Soulseek ----
+
+    /// Line a song up to be looked for elsewhere, once.
+    fn ask_web(&mut self, i: usize) -> bool {
+        if self.web.is_none() || self.jobs[i].web_asked {
+            return false;
+        }
+        self.drop_current(i);
+        let j = &mut self.jobs[i];
+        (j.web, j.web_asked, j.state) = (true, true, State::Searching);
+        (j.note, j.label) = ("Looking on YouTube and SoundCloud".into(), String::new());
+        (j.done, j.size, j.speed) = (0, 0, 0);
+        self.jobs_dirty = true;
+        true
+    }
+
+    /// Start the next one: songs asked for first, the rest one at a time.
+    fn run_web(&mut self) {
+        let Some((tool, library, tx)) = self.web.clone() else { return };
+        let busy = self.jobs.iter().filter(|j| j.stop.is_some()).count();
+        let next = |quiet: bool| self.jobs.iter().position(|j| j.web && j.stop.is_none() && j.quiet == quiet);
+        let i = match (next(false), next(true)) {
+            (Some(i), _) if busy < 3 => i,
+            (None, Some(i)) if busy == 0 => i,
+            _ => return,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let j = &mut self.jobs[i];
+        j.stop = Some(stop.clone());
+        let (id, want, art, stash) = (j.id, j.want.clone(), j.art.clone(), j.stash);
+        let stem = self.nicotine.incoming().join(format!("web-{id}"));
+        std::thread::spawn(move || {
+            let tell = |news| drop(tx.send(Msg::Web { job: id, news }));
+            let file = web::fetch(&tool, &want, &stem, &stop, |s| tell(Web::Step(s)));
+            // Songs for the stash are named and labelled by the DJ.
+            let file = if stash { file } else { file.and_then(|f| shelve(&f, &want, &art, &library)) };
+            match file {
+                Some(f) if !stop.load(Relaxed) => tell(Web::Done(f)),
+                _ => {
+                    web::sweep(&stem);
+                    tell(Web::Nowhere);
+                }
+            }
+        });
+    }
+
+    fn web_news(&mut self, id: u64, news: Web) {
+        let Some(i) = self.jobs.iter().position(|j| j.id == id && j.web) else { return };
+        let j = &mut self.jobs[i];
+        self.jobs_dirty = true;
+        match news {
+            Web::Step(web::Step::Found(site)) => (j.label, j.note) = (site.clone(), format!("Found on {site}")),
+            Web::Step(web::Step::Progress { done, size, speed }) => {
+                (j.state, j.note) = (State::Downloading, String::new());
+                (j.done, j.size, j.speed) = (done, size, speed);
+            }
+            Web::Done(file) => {
+                (j.state, j.note, j.speed, j.done) = (State::Done, String::new(), 0, j.size);
+                (j.file, j.web, j.stop) = (Some(file), false, None);
+            }
+            Web::Nowhere => {
+                (j.state, j.note, j.label) = (State::Searching, String::new(), String::new());
+                (j.done, j.size, j.speed, j.web, j.stop) = (0, 0, 0, false, None);
+                // Back to the looser searches there was no time for before.
+                match j.tries.pop_front() {
+                    Some(text) => {
+                        let pool = self.search(text);
+                        self.jobs[i].pools = vec![pool];
+                    }
+                    None => self.fail(i, "Not on Soulseek, YouTube or SoundCloud right now"),
+                }
+            }
         }
     }
 
@@ -422,6 +525,9 @@ impl Desk {
             quiet: false,
             stash: false,
             keep: false,
+            web: false,
+            web_asked: false,
+            stop: None,
             since: Instant::now(),
             want,
             batch,
@@ -542,6 +648,16 @@ impl Desk {
 
     fn tick(&mut self, now: Instant) {
         self.keep_link(now);
+        // Without Nicotine+ there is still the rest of the internet.
+        if matches!(self.link, Link::Missing | Link::Restart | Link::Offline) {
+            for i in 0..self.jobs.len() {
+                let j = &self.jobs[i];
+                if !j.quiet && !j.web && j.state == State::Searching && now.saturating_duration_since(j.since) > Duration::from_secs(3) {
+                    self.ask_web(i);
+                }
+            }
+        }
+        self.run_web();
         if self.out.is_some() && self.online && !self.outdated {
             self.send_searches(now);
             for i in 0..self.jobs.len() {
@@ -630,6 +746,9 @@ impl Desk {
 
     fn advance(&mut self, i: usize, now: Instant) {
         let j = &self.jobs[i];
+        if j.web {
+            return;
+        }
         if j.quiet && j.state == State::Waiting && now - j.since > PATIENCE {
             self.drop_current(i);
             return self.fail(i, "Everyone who has it is busy");
@@ -688,6 +807,10 @@ impl Desk {
             self.jobs[i].copies = copies.into_iter().take(10).map(|(_, f)| f).collect();
             self.next_copy(i);
         } else if secs > 9.0 {
+            // Someone is waiting for this one, and looser searches seldom help.
+            if !self.jobs[i].quiet && self.ask_web(i) {
+                return;
+            }
             match self.jobs[i].tries.pop_front() {
                 Some(text) => {
                     let id = self.search(text);
@@ -721,6 +844,9 @@ impl Desk {
     }
 
     fn drop_current(&mut self, i: usize) {
+        if let Some(stop) = self.jobs[i].stop.take() {
+            stop.store(true, Relaxed);
+        }
         if let Some(c) = self.jobs[i].current.take()
             && self.jobs[i].state != State::Done
         {
@@ -754,6 +880,9 @@ impl Desk {
     }
 
     fn fail(&mut self, i: usize, why: &str) {
+        if self.ask_web(i) {
+            return;
+        }
         let j = &mut self.jobs[i];
         (j.state, j.note) = (State::Failed, why.into());
         self.jobs_dirty = true;
@@ -795,13 +924,34 @@ fn queries(want: &Want) -> VecDeque<String> {
     let lead = artist.split([',', '&']).next().unwrap_or(artist).trim();
     let mut out: VecDeque<String> = VecDeque::new();
     for q in [format!("{artist} {title}"), format!("{lead} {short}"), format!("{lead} {}", want.album), title.clone()] {
-        let q = fold(&q);
-        // A lone short word would match half the network.
-        if squash(&q).chars().count() >= 5 && !out.contains(&q) {
-            out.push_back(q);
+        // Soulseek drops the sign from "$now" and knows it as "now", while others write "snow".
+        let as_filed = q.contains('$').then(|| fold(&q.replace('$', " ")));
+        for q in as_filed.into_iter().chain([fold(&q)]) {
+            // A lone short word would match half the network.
+            if squash(&q).chars().count() >= 5 && !out.contains(&q) {
+                out.push_back(q);
+            }
         }
     }
     out
+}
+
+/// Label a song from the web and put it in the library.
+fn shelve(file: &Path, want: &Want, art: &str, library: &Path) -> Option<PathBuf> {
+    let song = crate::catalog::Song {
+        title: want.title.clone(),
+        artist: want.artist.clone(),
+        album: want.album.clone(),
+        art: art.into(),
+        ..Default::default()
+    };
+    if let Err(e) = dj::label(file, &song) {
+        eprintln!("labelling {}: {e}", file.display());
+    }
+    let name = dj::file_name(&want.artist, &want.title, &file.extension()?.to_string_lossy());
+    let to = library.join(dj::free_name(&name, |n| library.join(n).exists()));
+    dj::move_file(file, &to).inspect_err(|e| eprintln!("{}: {e}", to.display())).ok()?;
+    Some(to)
 }
 
 // ---- Nicotine+ itself ----------------------------------------------------
@@ -947,7 +1097,7 @@ fn with_plugin(config: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     #[test]
     fn plugin_is_switched_on_once() {
@@ -962,6 +1112,26 @@ mod tests {
     fn asks_in_several_ways() {
         let w = Want { title: "Psychoboost (feat. Danny Brown)".into(), artist: "Jane Remover".into(), album: "Revengeseekerz".into(), secs: 244 };
         assert_eq!(queries(&w), ["jane remover psychoboost", "jane remover revengeseekerz", "psychoboost"]);
+        let w = Want { title: "Florida".into(), artist: "$now Candido".into(), album: "Florida".into(), secs: 208 };
+        assert_eq!(queries(&w), ["now candido florida", "snow candido florida", "florida"]);
+    }
+
+    #[test]
+    fn looks_elsewhere_once_then_carries_on() {
+        let mut b = Bench::new();
+        let (tx, rx) = channel();
+        // A tool that is not there finds nothing.
+        b.desk.web = Some(("/nonexistent/yt-dlp".into(), "/nonexistent".into(), tx));
+        let want = Want { title: "Florida".into(), artist: "$now Candido".into(), album: String::new(), secs: 208 };
+        b.desk.asked(Ask::Get { songs: vec![Order { key: "f".into(), want, ..Default::default() }] });
+        assert_eq!(b.at(0.0)[0]["text"], "now candido florida");
+        b.at(10.0);
+        assert!(b.jobs.lock().unwrap()[0].web);
+        b.at(10.4);
+        b.desk.handle(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        // Not there either, so the other spelling gets its turn.
+        assert_eq!(b.at(11.0)[0]["text"], "snow candido florida");
+        assert!(!b.jobs.lock().unwrap()[0].web);
     }
 
     /// A desk wired to a pretend plugin, with time under our control.

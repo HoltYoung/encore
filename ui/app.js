@@ -108,6 +108,7 @@ const songKey = (title, by) => `${squash(title.replace(/[([](feat|ft|with )[^)\]
 const asked = () => jobs.filter(j => !j.quiet && (!j.stash || j.keep));
 const busyJob = j => !!j && !["done", "failed"].includes(j.state);
 const behind = () => jobs.filter(j => j.stash && !j.keep && busyJob(j));   // suggestions being fetched
+const held = j => stuck() && !j?.web;      // beyond Soulseek, nothing depends on Nicotine+
 const stuck = () => ["restart", "restarting", "starting", "offline", "missing"].includes(link);
 const jobFor = key => jobs.find(j => j.key === key);
 const have = key => [landed.get(key), owned.get(key), discover.ready[key]].find(id => id && tracks.has(id));
@@ -200,7 +201,7 @@ function paintJobs() {
 
 const jobIds = () => [...asked(), ...behind()].map(j => `${j.id}${j.quiet ? "q" : ""}`).join();
 const percent = j => j.size ? Math.min(99, Math.floor(j.done / j.size * 100)) : 0;
-const step = j => stuck() ? "Waiting for Nicotine+" : !j || j.state === "searching" ? "Finding the best copy" : j.state === "waiting" ? j.note || "Asking for it" : j.state === "done" ? "Finishing" : `${percent(j)}%`;
+const step = j => held(j) ? "Waiting for Nicotine+" : !j || j.state === "searching" ? j?.note || "Finding the best copy" : j.state === "waiting" ? j.note || "Asking for it" : j.state === "done" ? "Finishing" : `${percent(j)}%`;
 /// How far fetching ahead has come, in a line.
 function fetching() {
   if (stuck() || !discover.settings.ahead) return "";
@@ -213,7 +214,7 @@ function fetching() {
 function mark(key) {
   const j = jobFor(key);
   if (have(key)) return html`<span class="mark" title="Ready to play">${icon("check")}</span>`;
-  if (!busyJob(j) || stuck()) return "";
+  if (!busyJob(j) || held(j)) return "";
   return html`<span class="mark on">${j.state === "downloading" ? html`<i class="ring" style="--part:${percent(j)}%"></i>${percent(j)}%` : html`<i class="ring wait"></i>${j.state === "waiting" ? "In line" : "Finding"}`}</span>`;
 }
 /// The song Play is waiting for, above the player.
@@ -222,11 +223,11 @@ function paintGetting() {
   const key = keys.sort((a, b) => percent(jobFor(b) ?? {}) - percent(jobFor(a) ?? {}))[0], s = offers.get(key), j = jobFor(key);
   el.hidden = !s; $("#window").classList.toggle("getting", !!s);
   if (!s) { el.drawn = ""; return; }
-  const moving = !stuck() && j?.state === "downloading";
-  const says = { restart: "Nicotine+ has to restart first", restarting: "Restarting Nicotine+…", starting: "Opening Nicotine+…", offline: "Nicotine+ isn’t signed in", missing: "Nicotine+ isn’t set up" }[link]
+  const moving = !held(j) && j?.state === "downloading";
+  const says = { restart: "Nicotine+ has to restart first", restarting: "Restarting Nicotine+…", starting: "Opening Nicotine+…", offline: "Nicotine+ isn’t signed in", missing: "Nicotine+ isn’t set up" }[held(j) ? link : ""]
     ?? (moving ? `${percent(j)}% of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}` : step(j));
   const h = put(html`<div class="thumb" style="${thumb(s)}">${!thumb(s) && icon("song")}</div><div class="text"><b class="cut">${s.title}</b><span class="sub cut">${says}</span><i class="${moving ? "" : "wait"}"><u style="width:${moving ? percent(j) : 0}%"></u></i></div>
-    ${link === "restart" && html`<button class="pill" data-act="restart">Restart</button>`}<button class="stop" data-act="web-stop" title="Stop">${icon("x")}</button>`);
+    ${link === "restart" && held(j) && html`<button class="pill" data-act="restart">Restart</button>`}<button class="stop" data-act="web-stop" title="Stop">${icon("x")}</button>`);
   el.dataset.key = key;
   if (el.drawn !== h) { el.drawn = h; el.innerHTML = h; }
 }
@@ -285,13 +286,13 @@ function slot(key) {
   const j = jobFor(key), mineNow = T(have(key));
   if (mineNow?.stash) return html`<span class="here">${icon("check")}Ready</span><button class="get" data-act="web-get" title="Add to Library">${icon("plus")}</button>`;
   if (mineNow) return html`<button class="get ready" data-act="web-play" title="In your library. Play">${icon("play")}</button>`;
-  if (j?.quiet && (stuck() || !busyJob(j))) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("get")}</button>`;
-  if (j && busyJob(j) && stuck()) return html`<span>Waiting</span><button class="ring wait" data-act="web-stop" title="Stop">${icon("x")}</button>`;
+  if (j?.quiet && (held(j) || !busyJob(j))) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("get")}</button>`;
+  if (j && busyJob(j) && held(j)) return html`<span>Waiting</span><button class="ring wait" data-act="web-stop" title="Stop">${icon("x")}</button>`;
   if (!j && discover.coming.includes(key)) return html`<span>Up next</span><button class="ring wait" title="On its way">${icon("get")}</button>`;
   if (!j) return html`<button class="get" data-act="web-get" title="Add to Library">${icon("get")}</button>`;
   if (j.state === "failed") return html`<span title="${j.note}">Not found</span><button class="get" data-act="web-get" title="${j.note}. Try again">${icon("again")}</button>`;
   if (j.state === "done") return html`<span>Finishing</span>`;
-  return html`<span>${j.state === "searching" ? "Finding" : j.state === "waiting" ? j.note || "Asking" : `${percent(j)}%`}</span><button class="ring ${j.state === "downloading" ? "" : "wait"}" style="--part:${percent(j)}%" ${j.quiet ? html`data-act="web-get" title="Being fetched ahead. Add to Library"` : html`data-act="web-stop" title="Stop"`}>${icon(j.quiet ? "get" : "x")}</button>`;
+  return html`<span title="${j.note}">${j.state === "searching" ? j.web ? "Trying YouTube" : "Finding" : j.state === "waiting" ? j.note || "Asking" : `${percent(j)}%`}</span><button class="ring ${j.state === "downloading" ? "" : "wait"}" style="--part:${percent(j)}%" ${j.quiet ? html`data-act="web-get" title="Being fetched ahead. Add to Library"` : html`data-act="web-stop" title="Stop"`}>${icon(j.quiet ? "get" : "x")}</button>`;
 }
 /// `from` and `i` say which suggested list the song is in, if any.
 const webRow = (s, n, from, i) => html`<div class="web ${snap.id && have(s.key) === snap.id ? "on" : ""}" data-key="${s.key}" data-menu="web" ${from ? html`data-from="${from}" data-i="${i}"` : ""}>
@@ -319,7 +320,7 @@ const fetchLine = () => html`<div class="fetching" data-fetching>${fetching()}</
 const megabytes = n => `${(n / 1e6).toFixed(1)} MB`;
 function jobBody(j) {
   const busy = !["done", "failed"].includes(j.state), ready = have(j.key);
-  const says = { searching: "Finding the best copy", waiting: j.note || "Asking for it", downloading: `${megabytes(j.done)} of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}`, done: "Ready to play", failed: j.note }[busy && stuck() ? "" : j.state] ?? "Waiting for Nicotine+";
+  const says = { searching: j.note || "Finding the best copy", waiting: j.note || "Asking for it", downloading: `${megabytes(j.done)} of ${megabytes(j.size)}${j.speed ? `, ${megabytes(j.speed)}/s` : ""}`, done: "Ready to play", failed: j.note }[busy && held(j) ? "" : j.state] ?? "Waiting for Nicotine+";
   return html`<div class="thumb" style="${webArt(j.art)}">${!webArt(j.art) && icon("song")}</div>
     <div class="name"><b class="cut">${j.title}</b><span class="sub cut">${j.artist}</span></div>
     <div class="says sub"><span class="cut">${says}</span>${busy && html`<i class="${j.state === "downloading" ? "" : "wait"}"><u style="width:${j.size ? j.done / j.size * 100 : 0}%"></u></i>`}</div>

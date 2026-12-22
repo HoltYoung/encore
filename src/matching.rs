@@ -115,7 +115,7 @@ pub fn plain_title(title: &str) -> String {
 }
 
 /// A different recording altogether, unless the wanted title says so too.
-const OTHER_VERSIONS: &[&str] = &[
+pub const OTHER_VERSIONS: &[&str] = &[
     "remix", "rmx", "karaoke", "instrumental", "instrumentals", "acapella", "acappella", "nightcore", "slowed",
     "sped", "reverb", "8d", "cover", "tribute", "snippet", "stem", "stems", "demo", "live", "bootleg", "mashup",
     "hardtekk", "ringtone", "reprise", "interview", "reaction", "chopped", "screwed", "teaser", "type",
@@ -240,7 +240,8 @@ pub fn score(want: &Want, file: &File) -> Option<f64> {
     }
 
     let artist = squash(&want.artist);
-    if !artist.is_empty() && !path.contains(&artist) {
+    let bare = squash(&want.artist.replace('$', ""));
+    if !artist.is_empty() && !path.contains(&artist) && (bare.chars().count() < 5 || !path.contains(&bare)) {
         // Without the artist's name, only an exact length and a distinctive title will do.
         if gap.is_none_or(|g| g > 2) || title.split(' ').count() < 3 {
             return None;

@@ -255,7 +255,7 @@ fn outdated(all: &[Kept], room: u64, now: u64) -> Vec<String> {
 }
 
 /// A file name that works everywhere and tells what the song is.
-fn file_name(artist: &str, title: &str, ext: &str) -> String {
+pub fn file_name(artist: &str, title: &str, ext: &str) -> String {
     let clean = |s: &str| {
         let s: String = s.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
         let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -265,7 +265,7 @@ fn file_name(artist: &str, title: &str, ext: &str) -> String {
 }
 
 /// `name`, or `name (2)` and so on until nothing else has it.
-fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     std::iter::once(name.to_string())
         .chain((2..).map(|n| format!("{stem} ({n}).{ext}")))
@@ -273,7 +273,7 @@ fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
         .expect("endless names")
 }
 
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to).or_else(|_| {
         // Another disk: copy, then remove.
         let tmp = to.with_extension("encore-part");
@@ -285,7 +285,7 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Shared files come with all sorts of labels. Use the catalogue's, and its cover
 /// if there is none. A file that cannot be labelled still plays.
-fn label(path: &Path, song: &Song) -> Result<(), Box<dyn std::error::Error>> {
+pub fn label(path: &Path, song: &Song) -> Result<(), Box<dyn std::error::Error>> {
     let mut file = lofty::read_from_path(path)?;
     if file.primary_tag().is_none() {
         file.insert_tag(Tag::new(file.primary_tag_type()));
