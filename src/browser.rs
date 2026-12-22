@@ -22,6 +22,28 @@ pub fn installed() -> Option<PathBuf> {
     NAMES.iter().find_map(|n| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file()))
 }
 
+/// Close a browser still holding this profile, say after a crash. A second one
+/// would only hand its window to the first, out of Encore's reach.
+fn leave(profile: &Path) {
+    let lock = profile.join("SingletonLock");
+    let holder = || {
+        let to = std::fs::read_link(&lock).ok()?;
+        let pid: i32 = to.to_str()?.rsplit('-').next()?.parse().ok()?;
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        // The number may belong to something else by now.
+        String::from_utf8_lossy(&line).contains(profile.to_str()?).then_some(pid)
+    };
+    let Some(pid) = holder() else { return };
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    for _ in 0..50 {
+        if holder().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
 type Pending = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
 
 pub struct Browser {
@@ -51,6 +73,7 @@ impl Browser {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(profile).map_err(failed)?;
         }
+        leave(profile);
         let (to_read, to_write) = pipe().map_err(failed)?;
         let (from_read, from_write) = pipe().map_err(failed)?;
         let mut cmd = Command::new(exe);

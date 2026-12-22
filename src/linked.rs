@@ -36,7 +36,7 @@ impl Service {
     }
     fn sign_in(self) -> &'static str {
         match self {
-            Apple => "https://music.apple.com/us/library/playlists",
+            Apple => "https://music.apple.com/us/new",
             Spotify => "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
         }
     }
@@ -45,6 +45,14 @@ impl Service {
         match self {
             Apple => "return location.host === 'music.apple.com' && !!window.MusicKit?.getInstance?.()?.isAuthorized",
             Spotify => "return location.host === 'open.spotify.com' && !!document.querySelector('[data-testid=user-widget-link]')",
+        }
+    }
+    /// Bring up the sign-in form, where the page does not open on it.
+    fn show_form(self) -> &'static str {
+        match self {
+            Apple => "const b = window.MusicKit?.getInstance?.() && document.querySelector('[data-testid=sign-in-button]'); b?.click(); return !!b",
+            // Spotify opens on its form, and comes back signed in.
+            Spotify => "return false",
         }
     }
     fn script(self) -> String {
@@ -557,6 +565,7 @@ impl Inner {
         let _still = self.opening.lock().unwrap();
         let b = Browser::start(&self.profile, Some(s.sign_in()))?;
         let mut sessions: HashMap<String, String> = HashMap::new();
+        let mut shown = false;
         let end = Instant::now() + secs(900);
         let done = loop {
             std::thread::sleep(Duration::from_millis(1200));
@@ -571,7 +580,12 @@ impl Inner {
                 {
                     sessions.insert(t.clone(), id);
                 }
-                sessions.get(t).is_some_and(|id| b.run(id, s.signed_in(), secs(4)).is_ok_and(|v| v == true))
+                let Some(id) = sessions.get(t) else { return false };
+                let signed = b.run(id, s.signed_in(), secs(4)).is_ok_and(|v| v == true);
+                if !signed && !shown {
+                    shown = b.run(id, s.show_form(), secs(4)).is_ok_and(|v| v == true);
+                }
+                signed
             });
             if signed {
                 // Let it finish storing the sign-in.
@@ -580,7 +594,7 @@ impl Inner {
             }
         };
         b.close();
-        if done { Ok(()) } else { Err(format!("The {} window was closed before signing in.", s.name())) }
+        if done { Ok(()) } else { Err(format!("The {} window closed before you were signed in. Try Link again.", s.name())) }
     }
 
     fn sync(&self, s: Service) {
