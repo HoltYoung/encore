@@ -1,21 +1,21 @@
 <div align="center">
   <img src="icons/icon.svg" width="128" alt="Encore logo: a letter e that is also a replay loop around a play button">
   <h1>Encore</h1>
-  <p>A music player in the style of Apple Music that can also find and download songs,<br>
-  through <a href="https://nicotine-plus.org">Nicotine+</a> and the Soulseek network. For Linux.</p>
+  <p>A music player in the style of Apple Music. It plays your files and your Apple Music or Spotify library,<br>
+  and finds and downloads anything else through <a href="https://nicotine-plus.org">Nicotine+</a> and the Soulseek network. For Linux.</p>
 </div>
 
-![Album library with the player bar at the bottom](docs/albums.webp)
+![A linked Apple Music playlist, with playlists from Apple Music and Spotify in the sidebar](docs/linked.webp)
 
+- **Your Apple Music and Spotify in one place.** Sign in once. Your playlists and saved songs show up beside your files,
+  stay up to date and feed the recommendations. [More below](#link-apple-music-or-spotify).
 - **Search once.** Type any song, typos included. Encore shows what you own first, then real
-  songs and albums, each listed once.
+  songs and albums, each listed once, usually with originals above remixes and covers.
 - **Get it with one click.** Encore looks at every copy people are sharing, skips remixes,
   slowed versions and fakes, and takes the best one that can arrive soon. If someone refuses
   or stalls, it moves on to the next person. Double-click to play as soon as it lands.
 - **YouTube and SoundCloud as a backup.** Nobody on Soulseek has it? Encore looks for the artist's own upload there, checks
   artist, title and length, and labels it properly. Needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`sudo dnf install yt-dlp`); uses no account.
-- **Linked accounts.** Sign in to Apple Music or Spotify once and your playlists and saved songs show up, stay up to date,
-  feed the recommendations, and play in full if your plan allows it (Apple Music, Spotify Premium). Files you have come first.
 - **Playlists without an account.** Paste a public link or pick an exported file (CSV, Music library XML, Spotify's
   account data). Songs you have are added at once, the rest arrive in the background, in the right order.
 - **Whole albums**, from one person's folder where possible.
@@ -25,6 +25,20 @@
 ![An imported playlist filling up, with synced lyrics](docs/import.webp)
 
 **Synced lyrics** come from the file, or from [lrclib.net](https://lrclib.net) if it has none.
+
+## Link Apple Music or Spotify
+
+Open **Settings**, click **Link** and sign in on the service's own page. Leave that window open; it closes by itself when you're in.
+
+- **Full songs** play inside Encore with Apple Music or Spotify Premium. On a free plan your playlists still show up,
+  and Encore gets the songs from Soulseek, YouTube or SoundCloud.
+- **Your own files come first**, and songs the service doesn't have are found elsewhere. Any linked playlist can be downloaded.
+- **Suggestions learn from it**: the artists you save and play there count from day one.
+- **Unlink** signs Encore out and takes the playlists away. Files you downloaded stay.
+
+You need Google Chrome, Brave, Edge or Vivaldi. Encore runs a separate, hidden one that holds the sign-in and plays the services'
+own web players; your password never reaches Encore. This is unofficial, may be against their terms, and can stop working when they
+change something. Apple Music has been used with a real account; Spotify has not been tried signed in yet, so expect rough edges there.
 
 ## Discover
 
@@ -47,9 +61,11 @@
 
 ![A mix made from the words "Late night drive", with Endless Play in the queue](docs/mood.webp)
 
-Your listening history never leaves your computer.
+Encore keeps your listening history on your computer. Songs streamed from a linked account count there as usual.
 
 ## Screenshots
+
+![Album library, mixing files and linked songs](docs/albums.webp)
 
 | Search | Album downloads |
 |---|---|
@@ -81,10 +97,7 @@ in the background when needed. If it was already open the first time, press **Re
 Windows and macOS are not supported yet.
 
 Song names, artwork, previews and lengths come from Deezer's public catalogue, which receives the words you search for
-and the names of artists and songs Encore looks up for suggestions. Linked accounts need Google Chrome (or Brave, Edge, Vivaldi):
-Encore runs a separate, hidden one that holds the sign-in and plays the services' own web players. Passwords are typed on their
-pages and never reach Encore. This is unofficial, may be against their terms, and can stop working when they change something.
-Apple Music has been used with a real account; Spotify has not been tried signed in yet, so expect rough edges there.
+and the names of artists and songs Encore looks up for suggestions.
 Lyrics are looked up on lrclib.net while
 you have them open, by song and artist name; Settings turns that off. Songs Soulseek doesn't have are looked up on YouTube and SoundCloud;
 mind their terms and your local law. Fetching ahead pauses on metered connections and when the disk is nearly full.
@@ -96,7 +109,7 @@ Only download and share what you have the right to.
   `rust cargo gcc cmake webkit2gtk4.1-devel alsa-lib-devel dbus-devel openssl-devel`.
   `./build-on-rig.sh` does the same on another computer over SSH, in a throwaway container.
 - **Another folder**: `encore /path/to/music`, or `{"folder": "/path"}` in `~/.config/encore/config.json`.
-- **Your data**: playlists and favourites in `~/.local/share/encore/mine.json`; the queue and play counts in `session.json` and suggestions and listening history in `dj.json` beside it. `~/.cache/encore` can be deleted at any time.
+- **Your data**: playlists and favourites in `~/.local/share/encore/mine.json`; the queue and play counts in `session.json`, suggestions and listening history in `dj.json`, and linked accounts in `linked.json` and `linked/` (this holds your sign-in, so don't share it) beside it. `~/.cache/encore` can be deleted at any time.
 - **Your music files are only ever read**, never changed or deleted. Only songs Encore fetched by itself get their labels tidied and are cleaned up; they wait in `encore-stash` in Nicotine+'s data folder.
 
 | Keys | |
