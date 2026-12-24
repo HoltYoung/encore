@@ -553,16 +553,17 @@ const pages = {
 // ---- Linked accounts -----------------------------------------------------
 
 const SERVICE = { apple: "Apple Music", spotify: "Spotify" };
-const streams = () => accounts.some(a => a.linked && a.stream);
+const streams = () => accounts.some(a => a.linked && a.stream && !a.signed_out);
 const farList = at => { const [s, id] = (at ?? "").split(/\/(.*)/s), a = accounts.find(a => a.service === s); return [a, a?.lists.find(l => l.id === id)]; };
 /// A file if there is one, else the stream.
 const farId = s => onDisk(s.key) ? have(s.key) : s.track && T(s.track) ? s.track : have(s.key);
 function accountRows() {
   return accounts.map(a => {
     const says = a.busy === "signing in" ? "Sign in in the window that opened, and leave it open. It closes by itself once you’re in." : a.busy ? "Reading your songs and playlists…"
+      : a.signed_out && !/closed before/.test(a.error) ? `You’re signed out on this computer. Sign in to play your songs and keep your playlists up to date.`
       : a.error || (!a.possible ? "Needs Google Chrome on this computer, which plays the songs out of sight." : !a.linked ? (a.service === "apple" ? "See your library and playlists, and play them in full with your subscription." : "See your Liked Songs and playlists. Premium plays them directly; on a free plan Encore gets the songs elsewhere, without adverts.")
       : `${a.name ? `${a.name}. ` : ""}${plural(a.songs, "saved song")}, ${plural(a.lists.length, "playlist")}. ${a.stream ? "Plays in full." : "This plan doesn’t play directly, so Encore gets songs elsewhere."}`);
-    return html`<div class="setting"><span><b>${SERVICE[a.service]}</b><span class="sub">${says}</span></span><span class="choices">${a.linked ? html`<button data-act="account" data-do="sync" data-id="${a.service}" ${a.busy ? "disabled" : ""}>Refresh</button><button data-act="unlink" data-id="${a.service}">Unlink</button>` : html`<button data-act="account" data-do="link" data-id="${a.service}" ${a.busy || !a.possible ? "disabled" : ""}>Link</button>`}</span></div>`;
+    return html`<div class="setting"><span><b>${SERVICE[a.service]}</b><span class="sub">${says}</span></span><span class="choices">${a.linked ? html`<button data-act="account" data-do="${a.signed_out ? "link" : "sync"}" data-id="${a.service}" ${a.busy ? "disabled" : ""}>${a.signed_out ? "Sign In" : "Refresh"}</button><button data-act="unlink" data-id="${a.service}">Unlink</button>` : html`<button data-act="account" data-do="link" data-id="${a.service}" ${a.busy || !a.possible ? "disabled" : ""}>Link</button>`}</span></div>`;
   });
 }
 async function loadAccounts() {

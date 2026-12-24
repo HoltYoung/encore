@@ -136,6 +136,8 @@ struct List {
 #[serde(default)]
 struct Account {
     linked: bool,
+    /// Linked, but the service asks for a new sign-in. Only that changes it back.
+    signed_out: bool,
     name: String,
     /// The plan plays whole songs without adverts.
     stream: bool,
@@ -180,6 +182,7 @@ struct SongView {
 pub struct View {
     service: Service,
     linked: bool,
+    signed_out: bool,
     name: String,
     stream: bool,
     synced: u64,
@@ -244,8 +247,6 @@ struct Inner {
     used: Mutex<Instant>,
     signing: Mutex<()>,
     missed: Mutex<HashSet<String>>,
-    /// Services that turned out to be signed out. Only a new sign-in changes that.
-    lost: Mutex<HashSet<Service>>,
     now: Mutex<Now>,
     tell: Box<dyn Fn(bool) + Send + Sync>,
 }
@@ -257,7 +258,7 @@ pub struct Linked {
 }
 
 fn signed_out(s: Service) -> String {
-    format!("{} signed you out. Link it again in Settings.", s.name())
+    format!("{} signed you out. Sign in again in Settings.", s.name())
 }
 
 fn secs(n: u64) -> Duration {
@@ -282,7 +283,6 @@ impl Linked {
             used: Mutex::new(Instant::now()),
             signing: Default::default(),
             missed: Default::default(),
-            lost: Default::default(),
             now: Default::default(),
             tell: Box::new(tell),
         });
@@ -301,8 +301,8 @@ impl Linked {
         std::thread::sleep(secs(2));
         loop {
             for s in [Apple, Spotify] {
-                let (linked, synced) = self.i.with(s, |a| (a.linked, a.synced));
-                if linked && !self.i.is_lost(s) && tried.get(&s).is_none_or(|t| t.elapsed() > secs(1800)) {
+                let (linked, synced) = self.i.with(s, |a| (a.linked && !a.signed_out, a.synced));
+                if linked && tried.get(&s).is_none_or(|t| t.elapsed() > secs(1800)) {
                     tried.insert(s, Instant::now());
                     if unix().saturating_sub(synced) > 3600 {
                         self.i.sync(s);
@@ -340,7 +340,7 @@ impl Linked {
                 };
                 let liked = (s == Spotify && !a.songs.is_empty()).then(|| ListView { id: "liked".into(), name: "Liked Songs".into(), songs: a.songs.iter().map(song).collect() });
                 let lists = liked.into_iter().chain(a.lists.iter().map(|l| ListView { id: l.id.clone(), name: l.name.clone(), songs: l.songs.iter().map(song).collect() }));
-                View { service: s, linked: a.linked, name: a.name.clone(), stream: a.stream, synced: a.synced, songs: a.songs.len(), lists: lists.collect(), busy, error, possible }
+                View { service: s, linked: a.linked, signed_out: a.signed_out, name: a.name.clone(), stream: a.stream, synced: a.synced, songs: a.songs.len(), lists: lists.collect(), busy, error, possible }
             })
             .into()
     }
@@ -424,8 +424,7 @@ impl Linked {
             drop(_one);
             match done {
                 Ok(()) => {
-                    i.with(s, |a| a.linked = true);
-                    i.lost.lock().unwrap().remove(&s);
+                    i.with(s, |a| (a.linked, a.signed_out) = (true, false));
                     i.sync(s);
                 }
                 Err(e) => i.mark(s, "", &e),
@@ -477,19 +476,18 @@ impl Inner {
         f(self.saved.lock().unwrap().of(s))
     }
 
-    fn is_lost(&self, s: Service) -> bool {
-        self.lost.lock().unwrap().contains(&s)
-    }
-
     fn can_stream(&self, s: Service) -> bool {
-        self.with(s, |a| a.linked && a.stream) && !self.is_lost(s)
+        self.with(s, |a| a.linked && a.stream && !a.signed_out)
     }
 
     /// Whether the service still knows the listener.
     fn signed(&self, s: Service, player: bool) -> Result<bool, String> {
         let signed = self.ask(s, player, "return encore.state()", secs(5))?["signed"] == true;
-        let mut lost = self.lost.lock().unwrap();
-        if signed { lost.remove(&s) } else { lost.insert(s) };
+        if self.with(s, |a| std::mem::replace(&mut a.signed_out, a.linked && !signed) == signed) {
+            self.save();
+            let busy = self.state.lock().unwrap().get(&s).map_or("", |x| x.0);
+            self.mark(s, busy, "");
+        }
         Ok(signed)
     }
 
