@@ -380,6 +380,16 @@ impl Linked {
         [Apple, Spotify].iter().any(|s| self.i.can_stream(*s))
     }
 
+    /// A song with this id may be wanted soon, so have its player open.
+    pub fn warm(&self, id: &str) {
+        let Some(s) = [Apple, Spotify].into_iter().find(|s| id.starts_with(&format!("{}-", s.id()))) else { return };
+        let i = self.i.clone();
+        // Someone else opening a page right now is most likely opening this one.
+        if i.can_stream(s) && i.opening.try_lock().is_ok() {
+            std::thread::spawn(move || i.page(s, true));
+        }
+    }
+
     /// Find a song on a linked service. Returns its track id; it is among the tracks by then.
     pub fn find(&self, song: &catalog::Song) -> Option<String> {
         if self.i.missed.lock().unwrap().contains(&song.key) {
@@ -528,15 +538,26 @@ impl Inner {
         }
     }
 
+    /// The service's page, if it is there and the browser is still running.
+    fn opened(&self, s: Service, player: bool) -> Option<Page> {
+        self.browser.lock().unwrap().as_ref().filter(|b| b.alive())?;
+        self.open.lock().unwrap().get(&(s, player)).cloned()
+    }
+
     /// The service's page, opened and ready.
     fn page(&self, s: Service, player: bool) -> Result<Page, String> {
         if self.signing.try_lock().is_err() {
             return Err("Finish signing in first.".into());
         }
+        *self.used.lock().unwrap() = Instant::now();
+        // One that is open must not wait for another that is still opening.
+        if let Some(p) = self.opened(s, player) {
+            return Ok(p);
+        }
         let _turn = self.opening.lock().unwrap();
         let b = self.browser()?;
-        if let Some(p) = self.open.lock().unwrap().get(&(s, player)) {
-            return Ok(p.clone());
+        if let Some(p) = self.opened(s, player) {
+            return Ok(p);
         }
         let page = b.open(s.home(), &s.script())?;
         let end = Instant::now() + secs(35);
@@ -784,8 +805,8 @@ impl Inner {
                             _ => {
                                 (want, *asked) = (true, Instant::now());
                                 let at = self.now.lock().unwrap().at;
-                                // The browser may have been let go during a long pause.
-                                if self.open.lock().unwrap().contains_key(&(*s, true)) { "encore.resume()".into() } else { format!("encore.volume({volume}); encore.play({}, {at})", json!(id)) }
+                                // The browser may have been let go during a long pause, so say what to play.
+                                format!("encore.volume({volume}); encore.resume({}, {at})", json!(id))
                             }
                         };
                         let _ = self.ask(*s, true, &code, secs(8));

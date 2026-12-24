@@ -90,7 +90,8 @@ impl Browser {
         }
         match window {
             Some(url) => cmd.arg("--window-size=1000,760").arg(format!("--app={url}")),
-            None => cmd.args(["--headless=new", "--window-size=1280,900", "about:blank"]),
+            // Nobody sees the hidden one. Without pictures it is ready in half the time.
+            None => cmd.args(["--headless=new", "--window-size=1280,900", "--blink-settings=imagesEnabled=false", "about:blank"]),
         };
         let (r, w) = (to_read.as_raw_fd(), from_write.as_raw_fd());
         unsafe {

@@ -168,6 +168,12 @@ fn account(app: State<App>, service: Service, act: String) {
     }
 }
 
+/// A linked song looks wanted.
+#[tauri::command]
+fn warm(app: State<App>, id: String) {
+    app.linked.warm(&id);
+}
+
 /// The id to play a song by from a linked account, if one has it.
 #[tauri::command(async)]
 fn stream(app: State<App>, song: catalog::Song) -> Option<String> {
@@ -300,7 +306,7 @@ fn main() {
         .register_uri_scheme_protocol("art", move |_, req| serve_art(&art_served, req.uri()))
         .invoke_handler(tauri::generate_handler![
             library, player, snapshot, plays, mine, save_mine, lyrics, reveal, catalog, catalog_album, soulseek, online, track_at,
-            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports, accounts, account, stream
+            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports, accounts, account, stream, warm
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

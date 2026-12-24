@@ -32,7 +32,7 @@
     const get = async o => (await ask("fetchPlaylist", { uri, offset: o, limit: 100 })).playlistV2, p = await get(0);
     return { id: id(uri), name: p.name, songs: (await rest(p.content, async o => (await get(o)).content, 100)).map(i => song(i.itemV2?.data)).filter(Boolean) };
   }
-  let ended = false, wrong = "", turn = 0, playing = "", length = 0, last = 0, begun = false, want = null;
+  let ended = false, wrong = "", turn = 0, playing = "", length = 0, last = 0, begun = false;
   const secs = t => (t ?? "").replace("-", "").split(":").reduce((s, x) => s * 60 + +x, 0);
   const text = n => document.querySelector(`[data-testid=${n}]`)?.textContent, button = () => document.querySelector("[data-testid=control-button-playpause]");
   const going = () => !!e.sound() && !e.sound().paused, press = on => { if (going() !== on) button()?.click(); };
@@ -67,7 +67,7 @@
       return (r.searchV2?.tracksV2?.items ?? []).map(i => song(i.item?.data)).filter(Boolean);
     },
     async play(track, at) {
-      const me = ++turn; ended = false; wrong = ""; playing = track; length = 0; last = 0; begun = false; want = [track, at];
+      const me = ++turn; ended = false; wrong = ""; playing = track; length = 0; last = 0; begun = false;
       visit(`/track/${track}`);
       const go = await e.until(() => location.pathname === `/track/${track}` && document.querySelector("[data-testid=track-page] [data-testid=play-button], [data-testid=action-bar-row] [data-testid=play-button]"), 9000);
       if (me !== turn) return;
@@ -77,7 +77,8 @@
       if (me === turn) { begun = true; if (at > 1) e.seek(at); }
       else if (playing === track) press(false);      // paused while it was starting
     },
-    resume: () => begun ? press(true) : void (want && e.play(...want)),
+    /// The page may be a new one that has not heard of the song.
+    resume: (track, at) => begun && playing === track ? press(true) : void e.play(track, at),
     pause: () => { if (!begun) turn++; press(false); },
     seek(at) {
       const s = document.querySelector("[data-testid=playback-progressbar] input[type=range]"); if (!s) return;

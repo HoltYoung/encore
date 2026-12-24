@@ -19,7 +19,7 @@
     } else { let next = first.next; while (next && out.length < most) { const p = await call(next, { limit: 100, ...q }); out.push(...p.data ?? []); next = p.next; } }
     return out;
   }
-  let ended = false, wrong = "", turn = 0, on = "", want = null, line = Promise.resolve();
+  let ended = false, wrong = "", turn = 0, on = "", line = Promise.resolve();
   Object.assign(e, {
     state: () => ({ ready: !!kit(), signed: !!kit()?.isAuthorized }),
     account: async () => ({ name: "", stream: !!(await call("/v1/me/account", { meta: "subscription" }))?.meta?.subscription?.active }),
@@ -34,7 +34,7 @@
     },
     search: async text => ((await call(`/v1/catalog/${kit().storefrontId}/search`, { term: text, types: "songs", limit: 15 })).results?.songs?.data ?? []).map(song).filter(Boolean),
     play(id, at) {
-      const k = kit(), me = ++turn; ended = false; wrong = ""; on = ""; want = [id, at];
+      const k = kit(), me = ++turn; ended = false; wrong = ""; on = "";
       if (!e.wired) { e.wired = true; k.autoplayEnabled = false; k.addEventListener("playbackStateDidChange", x => { if (on && [5, 10].includes(x.state)) ended = true; }); k.addEventListener("mediaPlaybackError", x => { wrong = String(x?.errorCode ?? x?.name ?? "error"); }); }
       // One at a time: MusicKit gives up on both if a second song is asked for too soon.
       return line = line.then(async () => {
@@ -51,7 +51,8 @@
         } catch (x) { if (me === turn) wrong = String(x?.errorCode ?? x?.name ?? x); }
       });
     },
-    resume: () => on ? kit().play() : void (want && e.play(...want)),
+    /// The page may be a new one that has not heard of the song.
+    resume: (id, at) => on === id ? kit().play() : void e.play(id, at),
     pause: () => { if (!on) turn++; return kit().pause(); }, seek: at => kit().seekToTime(at),
     now: () => { const k = kit(), m = e.sound(); return { at: m ? m.currentTime : k.currentPlaybackTime, length: k.currentPlaybackDuration, playing: !!on && !!k.isPlaying && !!m && !m.paused, ended, wrong, preview: !!k.previewOnly || k.nowPlayingItem?.playbackType === 1 }; },
   });

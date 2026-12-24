@@ -566,6 +566,13 @@ function accountRows() {
     return html`<div class="setting"><span><b>${SERVICE[a.service]}</b><span class="sub">${says}</span></span><span class="choices">${a.linked ? html`<button data-act="account" data-do="${a.signed_out ? "link" : "sync"}" data-id="${a.service}" ${a.busy ? "disabled" : ""}>${a.signed_out ? "Sign In" : "Refresh"}</button><button data-act="unlink" data-id="${a.service}">Unlink</button>` : html`<button data-act="account" data-do="link" data-id="${a.service}" ${a.busy || !a.possible ? "disabled" : ""}>Link</button>`}</span></div>`;
   });
 }
+/// Linked songs play in a hidden browser that takes a while to open, so that starts at the first sign one is wanted.
+let warmed = 0;
+function warm(id) {
+  if (!/^(apple|spotify)-/.test(id ?? "") || Date.now() - warmed < 3000) return;
+  warmed = Date.now();
+  invoke("warm", { id });
+}
 async function loadAccounts() {
   accounts = await invoke("accounts");
   for (const s of accounts.flatMap(a => a.lists.flatMap(l => l.songs))) if (!offers.has(s.key)) offers.set(s.key, s);
@@ -684,6 +691,7 @@ function go(view, arg, remember = true) {
   if (person.error) person = { id: null, data: null, error: "" }; // try again on the next visit
   if (remember) { trail.push({ ...route, top: page.scrollTop, query }); if (trail.length > 60) trail.shift(); }
   route = { view, arg };
+  if (view === "far") warm(arg.replace("/", "-"));
   if (view !== "search" && query) { query = ""; $("#search").value = ""; }
   render();
 }
@@ -1021,6 +1029,7 @@ document.addEventListener("change", e => { const name = e.target.dataset.setting
 function searchFor(q) { $("#search").value = q; $("#search").dispatchEvent(new Event("input", { bubbles: true })); }
 function playRow(r) { const ids = rowList(r); play(ids, ids.indexOf(r.dataset.id)); }
 
+document.addEventListener("pointerover", e => { const r = e.target.closest(".row, #b-play"); if (r) warm(r.id ? snap.id : r.dataset.id); });
 document.addEventListener("click", e => {
   const t = e.target;
   if (!t.closest("#menu")) { const open = !$("#menu").hidden; closeMenu(); if (open && t.closest("[data-act=menu]")) return; }
