@@ -36,10 +36,12 @@ Open **Settings**, click **Link** and sign in on the service's own page. Leave t
 - **Suggestions learn from it**: the artists you save and play there count from day one.
 - **Another computer** can take over the sign-in: close Encore on the new one and run `./copy-link.py HOST` there, where `HOST` is
   the one you are signed in on, reached with ssh. Tried with Apple Music only.
+- **Signed out by the service?** Playback stops, your queue stays, and Settings shows **Sign In**.
 - **Unlink** signs Encore out and takes the playlists away. Files you downloaded stay.
 
 You need Google Chrome, Brave, Edge or Vivaldi. Encore runs a separate, hidden one that holds the sign-in and plays the services'
-own web players; your password never reaches Encore. This is unofficial, may be against their terms, and can stop working when they
+own web players; your password never reaches Encore. It opens when you're about to play a linked song and closes after five idle
+minutes, so the first linked song after a break can take a few seconds to start. This is unofficial, may be against their terms, and can stop working when they
 change something. Apple Music has been used with a real account; Spotify has not been tried signed in yet, so expect rough edges there.
 
 ## Discover
@@ -69,7 +71,7 @@ Encore keeps your listening history on your computer. Songs streamed from a link
 
 ![Album library, mixing files and linked songs](docs/albums.webp)
 
-| Search | Album downloads |
+| Search | Downloads |
 |---|---|
 | ![Search results showing songs and albums](docs/search.webp) | ![Downloads page with progress for each song](docs/downloads.webp) |
 
@@ -101,8 +103,8 @@ cargo build --release
 ./install.sh target/release/encore
 ```
 
-With 8 GB of memory, `cargo build --release -j 4` leaves room for other apps. The library, playback and the interface have been
-tried there; linked accounts and downloading through Nicotine+ use the same code as on Intel but have not been tried on ARM yet.
+With 8 GB of memory, `cargo build --release -j 4` leaves room for other apps. The library, playback, the interface and a linked
+Apple Music account have been tried there. Downloading through Nicotine+ uses the same code as on Intel but has not been tried on ARM yet.
 
 ## Move your library to another computer
 
@@ -112,7 +114,8 @@ Close Encore on the new computer, set up Nicotine+ there, and copy these from th
   (`~/.var/app/org.nicotine_plus.Nicotine/data/nicotine` for the Flatpak, `~/.local/share/nicotine` otherwise).
 - Playlists, history and play counts: the `.json` files in `~/.local/share/encore`.
 
-Leave out `linked/`: that sign-in only opens on the computer it was made on. Link the account again under Settings.
+Leave out `linked/`: that sign-in only opens on the computer it was made on. Link the account again under Settings, or take the
+sign-in over with [`copy-link.py`](#link-apple-music-or-spotify).
 Soulseek allows one connection per account, so give each computer its own Soulseek name if both will be open at once.
 
 ## Requirements
@@ -120,6 +123,8 @@ Soulseek allows one connection per account, so give each computer its own Soulse
 Linux, with Nicotine+ installed (Flatpak or regular package) and signed in once. Encore adds a small
 plugin to Nicotine+ and uses its existing login. If Nicotine+ is closed, Encore opens it
 in the background when needed. If it was already open the first time, press **Restart Nicotine+** in Encore once.
+
+Encore itself settles at about 80 MB of memory. While linked songs play, the hidden browser takes about 700 MB more.
 
 Windows and macOS are not supported yet.
 
