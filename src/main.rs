@@ -268,6 +268,12 @@ fn serve_art(dir: &std::path::Path, uri: &http::Uri) -> http::Response<Vec<u8>> 
 }
 
 fn main() {
+    // Covers and songs are unpacked in big pieces on many threads, and glibc would
+    // keep that memory for each of them. This way every big piece goes straight back.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
     let xdg = |var: &str, fallback: &str| {
         let base = std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
