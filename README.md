@@ -88,6 +88,31 @@ curl -LO https://github.com/HoltYoung/encore/releases/latest/download/encore-lin
 For 64-bit Intel and AMD computers with glibc 2.39 or newer (Fedora 40, Ubuntu 24.04 and later) and WebKitGTK 4.1
 (`webkit2gtk4.1` on Fedora, `libwebkit2gtk-4.1-0` on Ubuntu). Only tried on Fedora 45 so far.
 
+### ARM computers, such as Apple Silicon Macs running Linux
+
+Supported; tried on a MacBook Air M2 with Fedora Asahi Remix 45. There is no ready-made download yet, so build it on the computer itself:
+
+```sh
+sudo dnf install rust cargo gcc cmake webkit2gtk4.1-devel alsa-lib-devel dbus-devel openssl-devel
+git clone https://github.com/HoltYoung/encore && cd encore
+cargo build --release
+./install.sh target/release/encore
+```
+
+With 8 GB of memory, `cargo build --release -j 4` leaves room for other apps. The library, playback and the interface have been
+tried there; linked accounts and downloading through Nicotine+ use the same code as on Intel but have not been tried on ARM yet.
+
+## Move your library to another computer
+
+Close Encore on the new computer, set up Nicotine+ there, and copy these from the old one. It works between Intel and ARM.
+
+- Your songs: the `downloads` and `encore-stash` folders in Nicotine+'s data folder
+  (`~/.var/app/org.nicotine_plus.Nicotine/data/nicotine` for the Flatpak, `~/.local/share/nicotine` otherwise).
+- Playlists, history and play counts: the `.json` files in `~/.local/share/encore`.
+
+Leave out `linked/`: that sign-in only opens on the computer it was made on. Link the account again under Settings.
+Soulseek allows one connection per account, so give each computer its own Soulseek name if both will be open at once.
+
 ## Requirements
 
 Linux, with Nicotine+ installed (Flatpak or regular package) and signed in once. Encore adds a small
@@ -107,7 +132,7 @@ Only download and share what you have the right to.
 
 - **Build**: `cargo build --release`, then `./install.sh target/release/encore`. On Fedora this needs
   `rust cargo gcc cmake webkit2gtk4.1-devel alsa-lib-devel dbus-devel openssl-devel`.
-  `./build-on-rig.sh` does the same on another computer over SSH, in a throwaway container.
+  `./build-on-rig.sh` does the same on another computer over SSH, in a throwaway container. Both need the same kind of processor.
 - **Another folder**: `encore /path/to/music`, or `{"folder": "/path"}` in `~/.config/encore/config.json`.
 - **Your data**: playlists and favourites in `~/.local/share/encore/mine.json`; the queue and play counts in `session.json`, suggestions and listening history in `dj.json`, and linked accounts in `linked.json` and `linked/` (this holds your sign-in, so don't share it) beside it. `~/.cache/encore` can be deleted at any time.
 - **Your music files are only ever read**, never changed or deleted. Only songs Encore fetched by itself get their labels tidied and are cleaned up; they wait in `encore-stash` in Nicotine+'s data folder.

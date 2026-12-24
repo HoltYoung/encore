@@ -7,6 +7,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 name=encore-build-$$
 rig() { ssh -o BatchMode=yes rig "$@"; }
+if [ "$(rig uname -m)" != "$(uname -m)" ]; then
+  echo "The rig has another kind of processor, so what it builds won't run here. Build on this computer instead; see the README." >&2
+  exit 1
+fi
 trap 'rig docker rm -f $name >/dev/null 2>&1 || true' EXIT
 rig docker run -d --name $name --cpus 4 --cpu-shares 128 --memory 6g \
   --security-opt apparmor=unconfined --tmpfs /build:exec,size=4g registry.fedoraproject.org/fedora:45 sleep 3600 >/dev/null
