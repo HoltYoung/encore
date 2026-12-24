@@ -23,6 +23,10 @@ const RATE: u32 = 48_000;
 const AHEAD_FRAMES: usize = RATE as usize * 3 / 2;
 /// Let the sound card sleep after being paused this long.
 const IDLE: Duration = Duration::from_secs(4);
+/// Stop after this many streamed songs in a row would not play.
+const STUMBLES: u32 = 3;
+/// Have the player for streamed songs ready this many seconds before it is needed.
+const WARM_UP: f64 = 20.0;
 
 /// Track id to (file, length in seconds). Shared with the library.
 pub type Paths = Arc<RwLock<HashMap<String, (PathBuf, f64)>>>;
@@ -120,6 +124,7 @@ impl Player {
             streams,
             far: None,
             turn: 0,
+            stumbles: 0,
             paths,
             session_file,
             snapshot: snapshot.clone(),
@@ -269,6 +274,8 @@ struct Segment {
     /// Seconds into the song at `start`.
     offset: f64,
     counted: bool,
+    /// A streamed song comes next, and its player was told.
+    warned: bool,
 }
 
 struct Feed {
@@ -297,6 +304,8 @@ struct Engine {
     streams: Box<dyn Streams>,
     far: Option<Far>,
     turn: u64,
+    /// Streamed songs in a row that would not play.
+    stumbles: u32,
     paths: Paths,
     session_file: PathBuf,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -359,6 +368,10 @@ impl Engine {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        // The listener asked for something, so it is worth trying again.
+        if matches!(cmd, Cmd::Play { .. } | Cmd::Toggle | Cmd::Resume | Cmd::Next | Cmd::Prev | Cmd::Jump { .. }) {
+            self.stumbles = 0;
+        }
         match &cmd {
             Cmd::Next => self.leave(true),
             Cmd::Prev if self.position() <= 3.0 => self.leave(false),
@@ -555,7 +568,7 @@ impl Engine {
         let at = self.resume_at;
         feed.source = self.open(&item, at);
         let failed = feed.source.is_none();
-        feed.segments.push_back(Segment { start: 0, item, offset: at, counted: false });
+        feed.segments.push_back(Segment { start: 0, item, offset: at, counted: false, warned: false });
         self.feed = Some(feed);
         if failed {
             self.skip_broken();
@@ -589,7 +602,7 @@ impl Engine {
 
     /// The current file will not open: drop it from the queue and move on.
     fn skip_broken(&mut self) {
-        (self.feed, self.far) = (None, None);
+        self.feed = None;
         self.resume_at = 0.0;
         let Some(uid) = self.queue.current().map(|i| i.uid) else { return };
         if self.queue.pos + 1 < self.queue.items.len() {
@@ -598,6 +611,19 @@ impl Engine {
             self.load();
         } else {
             self.set_playing(false);
+        }
+    }
+
+    /// A streamed song would not play. That can pass, so it stays in the queue. When
+    /// the service itself is the problem, the songs after it would only fail as well.
+    fn stumble(&mut self, stuck: bool) {
+        (self.feed, self.far) = (None, None);
+        self.resume_at = 0.0;
+        self.stumbles += 1;
+        let next = self.queue.current().and_then(|i| self.queue.after(i.uid)).and_then(|n| self.queue.index_of(n.uid));
+        match next {
+            Some(i) if !stuck && self.stumbles < STUMBLES => self.go(i),
+            _ => self.set_playing(false),
         }
     }
 
@@ -713,7 +739,7 @@ impl Engine {
             match (opened, next) {
                 (Some((source, item)), _) => {
                     f.source = Some(source);
-                    f.segments.push_back(Segment { start: f.pushed, item, offset: 0.0, counted: false });
+                    f.segments.push_back(Segment { start: f.pushed, item, offset: 0.0, counted: false, warned: false });
                 }
                 (None, Some(item)) if broken < 50 && Some(item.uid) != last => {
                     broken += 1;
@@ -754,10 +780,18 @@ impl Engine {
         let uid = s.item.uid;
         let secs = heard.saturating_sub(s.start) as f64 / RATE as f64;
         let length = self.paths.read().unwrap().get(&s.item.id).map_or(0.0, |p| p.1);
+        let warn = !s.warned && length > 0.0 && s.offset + secs > length - WARM_UP;
+        s.warned |= warn;
         if !s.counted && (secs > 30.0 || (length > 0.0 && secs > length / 2.0)) {
             s.counted = true;
             let id = s.item.id.clone();
             self.count(&id);
+        }
+        if warn {
+            let next = self.queue.after(uid).and_then(|n| self.path(n));
+            if let Some(p) = next.filter(|p| streamed(p).is_some()) {
+                self.streams.ready(&p);
+            }
         }
         if moved {
             if let Some(i) = self.queue.index_of(uid) {
@@ -783,6 +817,7 @@ impl Engine {
     }
 
     fn count(&mut self, id: &str) {
+        self.stumbles = 0;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let mut plays = self.plays.lock().unwrap();
         let p = plays.entry(id.into()).or_default();
@@ -810,8 +845,8 @@ impl Engine {
         if let Some(why) = now.failed {
             eprintln!("{id}: {why}");
             let from = self.path(&Item { id, uid, auto: false }).and_then(|p| streamed(&p).map(|s| s.0.name())).unwrap_or_default();
-            (self.on_event)(Event::Problem(format!("{from} couldn’t play that song")));
-            self.skip_broken();
+            (self.on_event)(Event::Problem(if now.stuck { why } else { format!("{from} couldn’t play that song") }));
+            self.stumble(now.stuck);
             self.changed();
         } else if now.ended {
             self.heard_out(uid);
@@ -855,5 +890,67 @@ impl Engine {
             plays: self.plays.lock().unwrap().clone(),
         };
         crate::store::save(&self.session_file, &session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linked::Now;
+    use std::path::Path;
+
+    /// A service whose songs all fail.
+    struct Broken {
+        now: Arc<Mutex<Now>>,
+        asked: Arc<AtomicU32>,
+        stuck: bool,
+    }
+
+    impl Streams for Broken {
+        fn play(&self, turn: u64, _: &Path, _: f64, _: f32) {
+            self.asked.fetch_add(1, Relaxed);
+            *self.now.lock().unwrap() = Now { turn, failed: Some("no".into()), stuck: self.stuck, ..Default::default() };
+        }
+        fn ready(&self, _: &Path) {}
+        fn pause(&self) {}
+        fn resume(&self) {}
+        fn seek(&self, _: f64) {}
+        fn volume(&self, _: f32) {}
+        fn now(&self) -> Now {
+            self.now.lock().unwrap().clone()
+        }
+    }
+
+    fn play_broken(stuck: bool, repeat: Repeat) -> (u32, Snapshot) {
+        let ids: Vec<String> = (0..20).map(|n| format!("apple-{n}")).collect();
+        let paths: Paths = Arc::new(RwLock::new(ids.iter().map(|i| (i.clone(), (i.replace('-', ":").into(), 200.0))).collect()));
+        let asked = Arc::new(AtomicU32::new(0));
+        let streams = Broken { now: Default::default(), asked: asked.clone(), stuck };
+        let file = std::env::temp_dir().join(format!("encore-test-{}-{stuck}-{repeat:?}.json", std::process::id()));
+        let player = Player::start(paths, Box::new(streams), file.clone(), |_| {});
+        player.send(Cmd::Repeat { mode: repeat });
+        player.send(Cmd::Play { ids, start: Some(0), shuffle: Some(false) });
+        // Long enough for all twenty, were they tried.
+        std::thread::sleep(Duration::from_millis(1800));
+        let end = player.snapshot();
+        player.quit();
+        let _ = std::fs::remove_file(file);
+        (asked.load(Relaxed), end)
+    }
+
+    #[test]
+    fn a_service_that_fails_does_not_run_through_the_queue() {
+        std::thread::scope(|s| {
+            for repeat in [Repeat::Off, Repeat::All, Repeat::One] {
+                s.spawn(move || {
+                    let (asked, end) = play_broken(false, repeat);
+                    assert_eq!((asked, end.playing, end.queue.len()), (STUMBLES, false, 20), "{repeat:?}");
+                });
+            }
+            s.spawn(|| {
+                let (asked, end) = play_broken(true, Repeat::All);
+                assert_eq!((asked, end.playing, end.queue.len(), end.index), (1, false, 20, 0));
+            });
+        });
     }
 }

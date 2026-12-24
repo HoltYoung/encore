@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 
 use lofty::prelude::*;
@@ -87,13 +87,15 @@ pub struct Library {
     /// Songs fetched ahead of time wait here until kept or cleaned up.
     pub stash: PathBuf,
     cache_file: PathBuf,
+    /// Artwork being made right now, so songs of one album do not each unpack it.
+    making: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Library {
     pub fn new(root: PathBuf, stash: PathBuf, cache_dir: &Path) -> Self {
         let art_dir = cache_dir.join("art");
         let _ = std::fs::create_dir_all(&art_dir);
-        Self { root, art_dir, stash, cache_file: cache_dir.join("library.json") }
+        Self { root, art_dir, stash, cache_file: cache_dir.join("library.json"), making: Default::default() }
     }
 
     /// Bring the library up to date. Only new or changed files are opened.
@@ -252,34 +254,42 @@ impl Library {
     /// Store artwork in three sizes: large, small, and a blurred one for backdrops.
     fn save_art(&self, data: &[u8]) -> Option<(String, String)> {
         let key = hash(data);
+        let turn = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
+        let made = {
+            let _turn = turn.lock().unwrap();
+            self.make_art(&key, data)
+        };
+        self.making.lock().unwrap().remove(&key);
+        made.map(|tint| (key, tint))
+    }
+
+    fn make_art(&self, key: &str, data: &[u8]) -> Option<String> {
         let file = |suffix: &str| self.art_dir.join(format!("{key}-{suffix}"));
-        if let (Ok(tint), true) = (std::fs::read_to_string(file("tint")), self.has_art(&key)) {
-            return Some((key, tint));
+        if let (Ok(tint), true) = (std::fs::read_to_string(file("tint")), self.has_art(key)) {
+            return Some(tint);
         }
-        let img = image::load_from_memory(data).ok()?.to_rgb8();
-        let img = image::DynamicImage::ImageRgb8(img);
-        let write = |img: &image::DynamicImage, suffix: &str, size: u32| {
-            let scaled = if img.width().max(img.height()) > size {
-                img.resize(size, size, image::imageops::FilterType::Lanczos3)
-            } else {
-                img.clone()
-            };
+        let fit = |img: image::DynamicImage, size: u32| {
+            if img.width().max(img.height()) > size { img.resize(size, size, image::imageops::FilterType::Lanczos3) } else { img }
+        };
+        // The original can be huge; everything after this works from the large size.
+        let img = fit(image::DynamicImage::ImageRgb8(image::load_from_memory(data).ok()?.into_rgb8()), 1200);
+        let write = |img: &image::DynamicImage, suffix: &str| {
             let mut bytes = vec![];
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90);
-            scaled.write_with_encoder(enc).ok()?;
+            img.write_with_encoder(enc).ok()?;
             // Songs of one album are read in parallel; never expose half a file.
             let tmp = file(&format!("{suffix}.{:?}", std::thread::current().id()));
             std::fs::write(&tmp, bytes).ok()?;
             std::fs::rename(tmp, file(suffix)).ok()
         };
-        write(&img, "l.jpg", 1200)?;
-        write(&backdrop(&img), "b.jpg", 160)?;
+        write(&img, "l.jpg")?;
+        write(&backdrop(&img), "b.jpg")?;
         let px = img.resize_exact(1, 1, image::imageops::FilterType::Triangle).to_rgb8();
         let [r, g, b] = px.get_pixel(0, 0).0;
         let tint = format!("{r},{g},{b}");
         std::fs::write(file("tint"), &tint).ok()?;
-        write(&img, "s.jpg", 400)?;
-        Some((key, tint))
+        write(&fit(img, 400), "s.jpg")?;
+        Some(tint)
     }
 
     /// Call `on_change` after files in the music folder settle down.

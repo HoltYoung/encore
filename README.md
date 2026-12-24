@@ -34,6 +34,8 @@ Open **Settings**, click **Link** and sign in on the service's own page. Leave t
   and Encore gets the songs from Soulseek, YouTube or SoundCloud.
 - **Your own files come first**, and songs the service doesn't have are found elsewhere. Any linked playlist can be downloaded.
 - **Suggestions learn from it**: the artists you save and play there count from day one.
+- **Another computer** can take over the sign-in: close Encore on the new one and run `./copy-link.py HOST` there, where `HOST` is
+  the one you are signed in on, reached with ssh. Tried with Apple Music only.
 - **Unlink** signs Encore out and takes the playlists away. Files you downloaded stay.
 
 You need Google Chrome, Brave, Edge or Vivaldi. Encore runs a separate, hidden one that holds the sign-in and plays the services'

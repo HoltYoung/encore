@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::browser::{self, Browser, Page};
+use crate::browser::{self, Browser, LATE, Page};
 use crate::catalog;
 use crate::library::{Track, album_id};
 use crate::matching::{plain_title, squash};
@@ -136,6 +136,8 @@ struct List {
 #[serde(default)]
 struct Account {
     linked: bool,
+    /// Linked, but the service asks for a new sign-in. Only that changes it back.
+    signed_out: bool,
     name: String,
     /// The plan plays whole songs without adverts.
     stream: bool,
@@ -180,6 +182,7 @@ struct SongView {
 pub struct View {
     service: Service,
     linked: bool,
+    signed_out: bool,
     name: String,
     stream: bool,
     synced: u64,
@@ -200,6 +203,8 @@ pub struct Now {
     pub started: bool,
     pub ended: bool,
     pub failed: Option<String>,
+    /// It failed for a reason that stops every song, and `failed` says it to the listener.
+    pub stuck: bool,
     pub seen: Option<Instant>,
 }
 
@@ -212,6 +217,8 @@ impl Now {
 /// How the engine plays songs that are not files.
 pub trait Streams: Send {
     fn play(&self, turn: u64, path: &Path, at: f64, volume: f32);
+    /// This is about to be asked for.
+    fn ready(&self, path: &Path);
     fn pause(&self);
     fn resume(&self);
     fn seek(&self, at: f64);
@@ -221,6 +228,7 @@ pub trait Streams: Send {
 
 enum Deck {
     Play { turn: u64, service: Service, id: String, at: f64 },
+    Ready(Service),
     Pause,
     Resume,
     Seek(f64),
@@ -247,6 +255,10 @@ struct Inner {
 pub struct Linked {
     i: Arc<Inner>,
     deck: Sender<Deck>,
+}
+
+fn signed_out(s: Service) -> String {
+    format!("{} signed you out. Sign in again in Settings.", s.name())
 }
 
 fn secs(n: u64) -> Duration {
@@ -289,19 +301,16 @@ impl Linked {
         std::thread::sleep(secs(2));
         loop {
             for s in [Apple, Spotify] {
-                let (linked, stream, synced) = self.i.with(s, |a| (a.linked, a.stream, a.synced));
+                let (linked, synced) = self.i.with(s, |a| (a.linked && !a.signed_out, a.synced));
                 if linked && tried.get(&s).is_none_or(|t| t.elapsed() > secs(1800)) {
-                    let first = tried.insert(s, Instant::now()).is_none();
+                    tried.insert(s, Instant::now());
                     if unix().saturating_sub(synced) > 3600 {
                         self.i.sync(s);
-                    } else if first && stream {
-                        // Have the player open, so the first song starts at once.
-                        let _ = self.i.page(s, true);
                     }
                 }
             }
             std::thread::sleep(secs(20));
-            let idle = !self.i.now.lock().unwrap().playing && self.i.used.lock().unwrap().elapsed() > secs(1200);
+            let idle = !self.i.now.lock().unwrap().playing && self.i.used.lock().unwrap().elapsed() > secs(300);
             if idle && self.i.signing.try_lock().is_ok() {
                 self.i.shut();
             }
@@ -331,7 +340,7 @@ impl Linked {
                 };
                 let liked = (s == Spotify && !a.songs.is_empty()).then(|| ListView { id: "liked".into(), name: "Liked Songs".into(), songs: a.songs.iter().map(song).collect() });
                 let lists = liked.into_iter().chain(a.lists.iter().map(|l| ListView { id: l.id.clone(), name: l.name.clone(), songs: l.songs.iter().map(song).collect() }));
-                View { service: s, linked: a.linked, name: a.name.clone(), stream: a.stream, synced: a.synced, songs: a.songs.len(), lists: lists.collect(), busy, error, possible }
+                View { service: s, linked: a.linked, signed_out: a.signed_out, name: a.name.clone(), stream: a.stream, synced: a.synced, songs: a.songs.len(), lists: lists.collect(), busy, error, possible }
             })
             .into()
     }
@@ -368,7 +377,17 @@ impl Linked {
     }
 
     pub fn can_stream(&self) -> bool {
-        [Apple, Spotify].iter().any(|s| self.i.with(*s, |a| a.linked && a.stream))
+        [Apple, Spotify].iter().any(|s| self.i.can_stream(*s))
+    }
+
+    /// A song with this id may be wanted soon, so have its player open.
+    pub fn warm(&self, id: &str) {
+        let Some(s) = [Apple, Spotify].into_iter().find(|s| id.starts_with(&format!("{}-", s.id()))) else { return };
+        let i = self.i.clone();
+        // Someone else opening a page right now is most likely opening this one.
+        if i.can_stream(s) && i.opening.try_lock().is_ok() {
+            std::thread::spawn(move || i.page(s, true));
+        }
     }
 
     /// Find a song on a linked service. Returns its track id; it is among the tracks by then.
@@ -378,7 +397,7 @@ impl Linked {
         }
         let mut answered = true;
         for s in [Apple, Spotify] {
-            if !self.i.with(s, |a| a.linked && a.stream) {
+            if !self.i.can_stream(s) {
                 continue;
             }
             let text = json!(format!("{} {}", plain_title(&song.title), lead(&song.artist))).to_string();
@@ -415,7 +434,7 @@ impl Linked {
             drop(_one);
             match done {
                 Ok(()) => {
-                    i.with(s, |a| a.linked = true);
+                    i.with(s, |a| (a.linked, a.signed_out) = (true, false));
                     i.sync(s);
                 }
                 Err(e) => i.mark(s, "", &e),
@@ -467,6 +486,21 @@ impl Inner {
         f(self.saved.lock().unwrap().of(s))
     }
 
+    fn can_stream(&self, s: Service) -> bool {
+        self.with(s, |a| a.linked && a.stream && !a.signed_out)
+    }
+
+    /// Whether the service still knows the listener.
+    fn signed(&self, s: Service, player: bool) -> Result<bool, String> {
+        let signed = self.ask(s, player, "return encore.state()", secs(5))?["signed"] == true;
+        if self.with(s, |a| std::mem::replace(&mut a.signed_out, a.linked && !signed) == signed) {
+            self.save();
+            let busy = self.state.lock().unwrap().get(&s).map_or("", |x| x.0);
+            self.mark(s, busy, "");
+        }
+        Ok(signed)
+    }
+
     fn save(&self) {
         crate::store::save(&self.file, &*self.saved.lock().unwrap());
     }
@@ -504,15 +538,26 @@ impl Inner {
         }
     }
 
+    /// The service's page, if it is there and the browser is still running.
+    fn opened(&self, s: Service, player: bool) -> Option<Page> {
+        self.browser.lock().unwrap().as_ref().filter(|b| b.alive())?;
+        self.open.lock().unwrap().get(&(s, player)).cloned()
+    }
+
     /// The service's page, opened and ready.
     fn page(&self, s: Service, player: bool) -> Result<Page, String> {
         if self.signing.try_lock().is_err() {
             return Err("Finish signing in first.".into());
         }
+        *self.used.lock().unwrap() = Instant::now();
+        // One that is open must not wait for another that is still opening.
+        if let Some(p) = self.opened(s, player) {
+            return Ok(p);
+        }
         let _turn = self.opening.lock().unwrap();
         let b = self.browser()?;
-        if let Some(p) = self.open.lock().unwrap().get(&(s, player)) {
-            return Ok(p.clone());
+        if let Some(p) = self.opened(s, player) {
+            return Ok(p);
         }
         let page = b.open(s.home(), &s.script())?;
         let end = Instant::now() + secs(35);
@@ -533,8 +578,9 @@ impl Inner {
     }
 
     fn ask(&self, s: Service, player: bool, code: &str, wait: Duration) -> Result<Value, String> {
-        let page = self.page(s, player)?;
-        self.browser()?.run(&page.session, code, wait)
+        let clear = |e: String| if e == LATE { format!("{} isn’t answering right now.", s.name()) } else { e };
+        let page = self.page(s, player).map_err(clear)?;
+        self.browser()?.run(&page.session, code, wait).map_err(clear)
     }
 
     /// Delete the service's cookies, which are what keeps it signed in.
@@ -603,8 +649,8 @@ impl Inner {
         }
         self.mark(s, "reading", "");
         let read = || -> Result<(Value, Value), String> {
-            if self.ask(s, false, "return encore.state()", secs(5))?["signed"] != true {
-                return Err(format!("{} signed you out. Link it again.", s.name()));
+            if !self.signed(s, false)? {
+                return Err(signed_out(s));
             }
             let account = self.ask(s, false, "return encore.account()", secs(25))?;
             Ok((account, self.ask(s, false, "return encore.library()", secs(600))?))
@@ -622,6 +668,13 @@ impl Inner {
         });
         // Reading is over; playing keeps its own page.
         self.drop_page(s, false);
+        {
+            // Nothing else is using the browser, so it need not wait to be idle.
+            let _turn = self.opening.lock().unwrap();
+            if self.open.lock().unwrap().is_empty() {
+                self.shut();
+            }
+        }
         let changed = match result {
             Ok((account, mut lib)) => {
                 let gone = self.with(s, |a| {
@@ -662,17 +715,29 @@ impl Inner {
         };
         if changed {
             (self.tell)(true);
-            if self.with(s, |a| a.stream) {
-                let _ = self.page(s, true);
-            }
         }
     }
 
     // ---- Playing ----
 
+    /// Show in Settings that a new sign-in is needed.
+    fn sign_out(&self, s: Service) -> String {
+        let why = signed_out(s);
+        self.mark(s, "", &why);
+        why
+    }
+
+    /// Tell the engine, unless it has moved on to another song.
+    fn fail(&self, turn: u64, why: String, stuck: bool) {
+        let mut now = self.now.lock().unwrap();
+        if now.turn == turn {
+            (now.failed, now.stuck, now.playing) = (Some(why), stuck, false);
+        }
+    }
+
     fn play_on(&self, rx: Receiver<Deck>) {
         // What is on: the service, the song, when it was asked for.
-        let mut on: Option<(Service, String, Instant)> = None;
+        let mut on: Option<(Service, String, Instant, u64)> = None;
         let mut volume = 1.0f32;
         let mut want = false;
         let mut kept: Option<Deck> = None;
@@ -705,13 +770,20 @@ impl Inner {
                     want = true;
                     // Started, not awaited: the page reports how it goes.
                     let code = format!("encore.volume({volume}); encore.play({}, {at})", json!(id));
-                    if let Err(e) = self.ask(service, true, &code, secs(8)) {
-                        self.now.lock().unwrap().failed = Some(e);
+                    let begun = match self.signed(service, true) {
+                        Ok(true) => self.ask(service, true, &code, secs(8)).map(drop),
+                        Ok(false) => Err(self.sign_out(service)),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = begun {
+                        eprintln!("{}: {e}", service.name());
+                        self.fail(turn, e, true);
                         want = false;
                     } else {
-                        on = Some((service, id, Instant::now()));
+                        on = Some((service, id, Instant::now(), turn));
                     }
                 }
+                Ok(Deck::Ready(s)) => drop(self.page(s, true)),
                 Ok(Deck::Volume(v)) => {
                     volume = v;
                     if let Some((s, ..)) = &on {
@@ -719,7 +791,7 @@ impl Inner {
                     }
                 }
                 Ok(d) => {
-                    if let Some((s, id, asked)) = &mut on {
+                    if let Some((s, id, asked, _)) = &mut on {
                         let code = match d {
                             Deck::Pause => {
                                 want = false;
@@ -733,8 +805,8 @@ impl Inner {
                             _ => {
                                 (want, *asked) = (true, Instant::now());
                                 let at = self.now.lock().unwrap().at;
-                                // The browser may have been let go during a long pause.
-                                if self.open.lock().unwrap().contains_key(&(*s, true)) { "encore.resume()".into() } else { format!("encore.volume({volume}); encore.play({}, {at})", json!(id)) }
+                                // The browser may have been let go during a long pause, so say what to play.
+                                format!("encore.volume({volume}); encore.resume({}, {at})", json!(id))
                             }
                         };
                         let _ = self.ask(*s, true, &code, secs(8));
@@ -752,9 +824,13 @@ impl Inner {
             if !want {
                 continue;
             }
-            let Some((s, _, asked)) = &on else { continue };
+            let Some((s, _, asked, turn)) = &on else { continue };
             let seen = self.ask(*s, true, "return encore.now()", secs(4)).unwrap_or_default();
             let mut now = self.now.lock().unwrap();
+            if now.turn != *turn {
+                // The next song was asked for meanwhile; this is about the one before.
+                continue;
+            }
             let playing = seen["playing"] == true;
             if playing || now.started {
                 now.at = seen["at"].as_f64().unwrap_or(now.at);
@@ -763,16 +839,20 @@ impl Inner {
             now.started |= playing;
             let wrong = seen["wrong"].as_str().filter(|w| !w.is_empty()).map(str::to_string);
             let wrong = wrong.or((seen["preview"] == true && playing).then(|| "only a preview came".into()));
-            now.failed = wrong.or((!playing && !now.started && asked.elapsed() > secs(25)).then(|| "it did not start".into()));
+            let failed = wrong.or((!playing && !now.started && asked.elapsed() > secs(25)).then(|| "it did not start".into()));
             now.ended = now.started && seen["ended"] == true;
-            if now.ended || now.failed.is_some() {
+            if now.ended || failed.is_some() {
                 want = false;
                 now.playing = false;
-                let failed = now.failed.clone();
                 drop(now);
                 if let Some(f) = failed {
                     eprintln!("{}: {f}", s.name());
                     let _ = self.ask(*s, true, "encore.pause()", secs(3));
+                    match self.signed(*s, true) {
+                        Ok(true) => self.fail(*turn, f, false),
+                        Ok(false) => self.fail(*turn, self.sign_out(*s), true),
+                        Err(e) => self.fail(*turn, e, true),
+                    }
                 }
             }
         }
@@ -785,6 +865,11 @@ impl Streams for Linked {
         if let Some((service, id)) = streamed(path) {
             let _ = self.deck.send(Deck::Volume(volume));
             let _ = self.deck.send(Deck::Play { turn, service, id: id.into(), at });
+        }
+    }
+    fn ready(&self, path: &Path) {
+        if let Some((service, _)) = streamed(path).filter(|(s, _)| self.i.can_stream(*s)) {
+            let _ = self.deck.send(Deck::Ready(service));
         }
     }
     fn pause(&self) {

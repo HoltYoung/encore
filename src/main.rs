@@ -168,6 +168,12 @@ fn account(app: State<App>, service: Service, act: String) {
     }
 }
 
+/// A linked song looks wanted.
+#[tauri::command]
+fn warm(app: State<App>, id: String) {
+    app.linked.warm(&id);
+}
+
 /// The id to play a song by from a linked account, if one has it.
 #[tauri::command(async)]
 fn stream(app: State<App>, song: catalog::Song) -> Option<String> {
@@ -268,6 +274,12 @@ fn serve_art(dir: &std::path::Path, uri: &http::Uri) -> http::Response<Vec<u8>> 
 }
 
 fn main() {
+    // Covers and songs are unpacked in big pieces on many threads, and glibc would
+    // keep that memory for each of them. This way every big piece goes straight back.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
     let xdg = |var: &str, fallback: &str| {
         let base = std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -294,7 +306,7 @@ fn main() {
         .register_uri_scheme_protocol("art", move |_, req| serve_art(&art_served, req.uri()))
         .invoke_handler(tauri::generate_handler![
             library, player, snapshot, plays, mine, save_mine, lyrics, reveal, catalog, catalog_album, soulseek, online, track_at,
-            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports, accounts, account, stream
+            catalog_artist, dj, discover, find_lyrics, import_link, import_text, imports, accounts, account, stream, warm
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

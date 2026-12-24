@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 const NAMES: [&str; 6] = ["google-chrome", "google-chrome-stable", "brave-browser", "microsoft-edge", "vivaldi", "chromium"];
 
+/// What `call` says when the browser took too long.
+pub const LATE: &str = "No answer in time.";
+
 pub fn installed() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     NAMES.iter().find_map(|n| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file()))
@@ -87,7 +90,8 @@ impl Browser {
         }
         match window {
             Some(url) => cmd.arg("--window-size=1000,760").arg(format!("--app={url}")),
-            None => cmd.args(["--headless=new", "--window-size=1280,900", "about:blank"]),
+            // Nobody sees the hidden one. Without pictures it is ready in half the time.
+            None => cmd.args(["--headless=new", "--window-size=1280,900", "--blink-settings=imagesEnabled=false", "about:blank"]),
         };
         let (r, w) = (to_read.as_raw_fd(), from_write.as_raw_fd());
         unsafe {
@@ -151,7 +155,7 @@ impl Browser {
         self.pipe.lock().unwrap().write_all(&bytes).map_err(|_| gone())?;
         let mut answer = rx.recv_timeout(wait).map_err(|_| {
             self.pending.lock().unwrap().remove(&id);
-            if self.alive() { "No answer in time.".into() } else { gone() }
+            if self.alive() { LATE.into() } else { gone() }
         })?;
         match answer["error"]["message"].as_str() {
             Some(e) => Err(e.into()),
